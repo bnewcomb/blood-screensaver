@@ -1,0 +1,12 @@
+Package {
+    name: "blood_screensaver"
+    version: "0.1.0"
+    entry: "blood_screensaver.main"
+    ffi: Ffi {
+        symbols: ["bs_host_*"]
+        windows: Link {
+            c_sources: ["csrc/win_host.c"]
+            libs: ["user32", "gdi32", "winmm"]
+        }
+    }
+}

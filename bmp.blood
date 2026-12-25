@@ -1,0 +1,57 @@
+namespace blood_screensaver
+
+/// Encodes a top-down BGRA u32 pixel buffer (0x00RRGGBB) into a standard 24-bit BMP image.
+pub fn encode_bmp_24(pixels: [u32], width: u32, height: u32) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let row_raw = w * 3
+    let row_pad = (4 - (row_raw % 4)) % 4
+    let row_stride = row_raw + row_pad
+    let pixel_bytes = row_stride * h
+    let file_size = 54 + pixel_bytes
+
+    let out = std.bytes.Bytes.with_capacity(file_size)
+    // BITMAPFILEHEADER (14 bytes)
+    out.push_byte('B')
+    out.push_byte('M')
+    out.push_u32_le(file_size.to_u32())
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u32_le(54)
+
+    // BITMAPINFOHEADER (40 bytes)
+    out.push_u32_le(40)
+    out.push_u32_le(width)
+    out.push_u32_le(height)
+    out.push_u16_le(1)
+    out.push_u16_le(24)
+    out.push_u32_le(0)
+    out.push_u32_le(pixel_bytes.to_u32())
+    out.push_u32_le(2835)
+    out.push_u32_le(2835)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+
+    // BMP rows are stored bottom-up in BGR order.
+    let ry: u64 = 0
+    while ry < h {
+        let y = (h - 1) - ry
+        let row_off = y * w
+        for x in 0..w {
+            let idx = row_off + x
+            let px: u32 = if idx < pixels.len() { pixels[idx] } else { 0 }
+            let b: u8 = (px & 0xff).to_u8()
+            let g: u8 = ((px >> 8) & 0xff).to_u8()
+            let r: u8 = ((px >> 16) & 0xff).to_u8()
+            out.push_byte(b)
+            out.push_byte(g)
+            out.push_byte(r)
+        }
+        for _ in 0..row_pad {
+            out.push_byte(0)
+        }
+        ry += 1
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}

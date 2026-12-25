@@ -1,0 +1,11 @@
+.blood/
+*.exe
+*.scr
+*.bmp
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/blood_screensaver

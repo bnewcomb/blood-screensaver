@@ -1,0 +1,819 @@
+namespace blood_screensaver
+
+@derive(Copy)
+pub struct Drip {
+    pub base_x: f32
+    pub head_y: f32
+    pub base_speed: f32
+    pub radius: f32
+    pub bulb_scale: f32
+    pub wobble_amp: f32
+    pub wobble_freq: f32
+    pub phase: f32
+    pub pulse_phase: f32
+    pub pulse_freq: f32
+    pub delay: f32
+    pub max_y: f32
+    pub stall_timer: f32
+    pub spawned_drop: bool
+    pub wave: u32
+}
+
+@derive(Copy)
+pub struct Drop {
+    pub active: bool
+    pub x: f32
+    pub y: f32
+    pub prev_y: f32
+    pub vy: f32
+    pub radius: f32
+    pub trail_strength: u8
+}
+
+pub struct BloodSim {
+    pub width: u32
+    pub height: u32
+    pub elapsed: f32
+    pub crest_base: f32
+    pub wave_count: u32
+    pub use_dark_bg: bool
+    pub rng: Rng
+    pub drips: Vec<Drip>
+    pub drops: Vec<Drop>
+    pub crest_y: Vec<f32>
+    pub pool_h: Vec<f32>
+    pub depth: Vec<u8>
+    pub desktop_bg: Vec<u32>
+    pub dark_bg: Vec<u32>
+    pub frame: Vec<u32>
+}
+
+priv fn pack_bgra(r: i32, g: i32, b: i32) -> u32 {
+    let cr = clamp_i32(r, 0, 255).to_u32()
+    let cg = clamp_i32(g, 0, 255).to_u32()
+    let cb = clamp_i32(b, 0, 255).to_u32()
+    cb | (cg << 8) | (cr << 16)
+}
+
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Generates a moody dark obsidian glass backdrop with subtle radial vignette
+/// and faint architectural sheen for dark mode and preview windows.
+pub fn build_dark_backdrop(width: u32, height: u32) -> Vec<u32> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let total = w * h
+    let bg = Vec.with_capacity<u32>(total)
+    let wf = if width > 1 { (width - 1).to_f32() } else { 1.0 }
+    let hf = if height > 1 { (height - 1).to_f32() } else { 1.0 }
+
+    for y in 0..h {
+        let ny = (y.to_f32() / hf) * 2.0 - 1.0
+        let v_grad = 1.0 - (y.to_f32() / hf) * 0.45
+        for x in 0..w {
+            let nx = (x.to_f32() / wf) * 2.0 - 1.0
+            let dist2 = nx * nx * 0.65 + ny * ny * 0.95
+            let vig = std.f32.max(0.18, 1.0 - dist2 * 0.58)
+            let sheen = std.f32.max(0.0, 1.0 - std.f32.abs(nx * 0.7 - ny * 0.35 + 0.15) * 1.9)
+            let base = (10.0 + 14.0 * vig * v_grad + 7.0 * sheen * vig).to_i32()
+            let r = base + 3
+            let g = base
+            let b = base + 2
+            bg.push(pack_bgra(r, g, b))
+        }
+    }
+    bg
+}
+
+priv fn make_drip(mut rng: Rng, width: u32, height: u32, slot: u64, total_slots: u64, initial: bool, wave: u32) -> Drip {
+    let wf = width.to_f32()
+    let hf = height.to_f32()
+    let span = wf / total_slots.to_f32()
+    let jitter = rng.range_f32(-0.42, 0.42) * span
+    let bx = std.f32.clamp((slot.to_f32() + 0.5) * span + jitter, 6.0, std.f32.max(7.0, wf - 6.0))
+
+    let heavy = rng.next_f32()
+    let radius = if heavy > 0.78 {
+        rng.range_f32(7.5, 13.5)
+    } else if heavy > 0.32 {
+        rng.range_f32(4.0, 7.6)
+    } else {
+        rng.range_f32(2.1, 4.1)
+    }
+
+    // Heavier rivulets run slightly faster and swell thicker at their tip.
+    let speed_scale = hf / 900.0
+    let base_speed = (22.0 + radius * 7.2 + rng.range_f32(0.0, 48.0)) * std.f32.max(0.55, speed_scale)
+    let reaches_bottom = rng.next_f32() > 0.28
+    let max_y = if reaches_bottom {
+        hf + radius * 4.5 + 24.0
+    } else {
+        rng.range_f32(hf * 0.24, hf * 0.88)
+    }
+
+    let delay = if initial {
+        if slot % 7 == 0 {
+            rng.range_f32(0.0, 0.35)
+        } else {
+            rng.range_f32(0.05, 5.2)
+        }
+    } else {
+        rng.range_f32(0.1, 3.4)
+    }
+
+    Drip {
+        base_x: bx
+        head_y: -radius
+        base_speed: base_speed
+        radius: radius
+        bulb_scale: rng.range_f32(1.32, 1.72)
+        wobble_amp: rng.range_f32(1.4, 7.2) * (radius / 6.0)
+        wobble_freq: rng.range_f32(0.009, 0.024)
+        phase: rng.range_f32(0.0, std.f32.TAU)
+        pulse_phase: rng.range_f32(0.0, std.f32.TAU)
+        pulse_freq: rng.range_f32(1.2, 3.6)
+        delay: delay
+        max_y: max_y
+        stall_timer: 0.0
+        spawned_drop: false
+        wave: wave
+    }
+}
+
+pub fn BloodSim.new(width: u32, height: u32, seed: u64, use_dark_bg: bool) -> BloodSim {
+    let w = if width > 0 { width } else { 320 }
+    let h = if height > 0 { height } else { 240 }
+    let total = w.to_u64() * h.to_u64()
+
+    let rng = Rng.from_seed(seed)
+    let dark_bg = build_dark_backdrop(w, h)
+    let desktop_bg = dark_bg.clone()
+    let frame = dark_bg.clone()
+
+    let depth = Vec.with_capacity<u8>(total)
+    for _ in 0..total {
+        depth.push(0)
+    }
+
+    let crest_y = Vec.with_capacity<f32>(w.to_u64())
+    let pool_h = Vec.with_capacity<f32>(w.to_u64())
+    for _ in 0..w.to_u64() {
+        crest_y.push(0.0)
+        pool_h.push(0.0)
+    }
+
+    let raw_count = (w / 15).to_u64()
+    let drip_count: u64 = if raw_count < 24 {
+        24
+    } else if raw_count > 160 {
+        160
+    } else {
+        raw_count
+    }
+
+    let drips = Vec.with_capacity<Drip>(drip_count)
+    for i in 0..drip_count {
+        drips.push(make_drip(mut rng, w, h, i, drip_count, true, 0))
+    }
+
+    let drops = Vec.with_capacity<Drop>(32)
+    for _ in 0..32 {
+        drops.push(Drop {
+            active: false
+            x: 0.0
+            y: 0.0
+            prev_y: 0.0
+            vy: 0.0
+            radius: 3.0
+            trail_strength: 120
+        })
+    }
+
+    BloodSim {
+        width: w
+        height: h
+        elapsed: 0.0
+        crest_base: 0.0
+        wave_count: 1
+        use_dark_bg: use_dark_bg
+        rng: rng
+        drips: drips
+        drops: drops
+        crest_y: crest_y
+        pool_h: pool_h
+        depth: depth
+        desktop_bg: desktop_bg
+        dark_bg: dark_bg
+        frame: frame
+    }
+}
+
+/// Resets the fluid heightfield and spawns a brand new set of blood drips.
+pub fn BloodSim.reset(mut sim: BloodSim) {
+    let total = sim.depth.len()
+    for i in 0..total {
+        sim.depth[i] = 0
+        sim.frame[i] = if sim.use_dark_bg { sim.dark_bg[i] } else { sim.desktop_bg[i] }
+    }
+    for cy in mut sim.crest_y {
+        cy = 0.0
+    }
+    for ph in mut sim.pool_h {
+        ph = 0.0
+    }
+    sim.elapsed = 0.0
+    sim.crest_base = 0.0
+    sim.wave_count += 1
+
+    let count = sim.drips.len()
+    for i in 0..count {
+        sim.drips[i] = make_drip(mut sim.rng, sim.width, sim.height, i, count, true, sim.wave_count)
+    }
+    for dr in mut sim.drops {
+        dr.active = false
+    }
+}
+
+/// Releases an immediate surge of fresh heavy rivulets from the top bezel.
+pub fn BloodSim.trigger_surge(mut sim: BloodSim) {
+    sim.wave_count += 1
+    let count = sim.drips.len()
+    let n = count / 3
+    for k in 0..n {
+        let idx = (sim.rng.next_u64() % count)
+        let d = make_drip(mut sim.rng, sim.width, sim.height, idx, count, false, sim.wave_count)
+        let boosted = Drip {
+            delay: sim.rng.range_f32(0.0, 0.25)
+            radius: std.f32.min(15.0, d.radius * 1.2)
+            base_speed: d.base_speed * 1.25
+            ..d
+        }
+        sim.drips[idx] = boosted
+    }
+}
+
+/// Switches between the captured desktop background and dark obsidian glass,
+/// re-shading the entire frame immediately.
+pub fn BloodSim.toggle_backdrop(mut sim: BloodSim) {
+    sim.use_dark_bg = !sim.use_dark_bg
+    sim.reshade_region(0, 0, (sim.width - 1).to_i32(), (sim.height - 1).to_i32())
+}
+
+/// Copies the active background into the output frame (used right after loading desktop capture).
+pub fn BloodSim.sync_initial_frame(mut sim: BloodSim) {
+    let total = sim.frame.len()
+    for i in 0..total {
+        sim.frame[i] = if sim.use_dark_bg { sim.dark_bg[i] } else { sim.desktop_bg[i] }
+    }
+}
+
+priv fn shade_blood_pixel(bg_px: u32, d: i32, gx: i32, gy: i32) -> u32 {
+    if d <= 0 {
+        return bg_px
+    }
+
+    let bg_b = (bg_px & 0xff).to_i32()
+    let bg_g = ((bg_px >> 8) & 0xff).to_i32()
+    let bg_r = ((bg_px >> 16) & 0xff).to_i32()
+
+    // Smooth liquid edge coverage (anti-aliased meniscus) + translucent Beer-Lambert tint.
+    let alpha = if d >= 56 { 255 } else { (d * 255) / 56 }
+    // Even thick blood lets a faint deep crimson memory of bright desktop UI peek through
+    // until depth exceeds ~175, then turns rich velvety arterial-to-venous red.
+    let opaque = if d >= 185 { 246 } else { 70 + (d * 176) / 185 }
+    let blend = (alpha * opaque) / 255
+
+    // Depth-driven arterial crimson -> deep venous burgundy color ramp.
+    // Thin film: translucent ruby (172, 10, 16); thick core: deep glossy blood (74, 2, 6).
+    let thick = clamp_i32((d - 22) * 255 / 233, 0, 255)
+    let inv_t = 255 - thick
+    let blood_r = (172 * inv_t + 74 * thick) / 255
+    let blood_g = (10 * inv_t + 2 * thick) / 255
+    let blood_b = (16 * inv_t + 6 * thick) / 255
+
+    // Top-left directional lighting over the fluid heightfield gradient.
+    // On an upper-left slope of a dome, depth[x-1] < depth[x+1] so gx < 0 => -gx > 0.
+    let light_dot = ((-gx) * 62 + (-gy) * 78) / 100
+
+    // Subsurface arterial red glow on the lit hemisphere, deep coagulated shadow on lower-right.
+    let rim_r = if light_dot > 0 {
+        let boost = clamp_i32((light_dot * 125) / 105, 0, 102)
+        blood_r + boost
+    } else {
+        let shadow = clamp_i32(((-light_dot) * 72) / 95, 0, 58)
+        blood_r - shadow
+    }
+    let rim_g = if light_dot > 0 {
+        blood_g + clamp_i32((light_dot * 18) / 120, 0, 14)
+    } else {
+        blood_g - clamp_i32(((-light_dot) * 4) / 100, 0, 3)
+    }
+    let rim_b = if light_dot > 0 {
+        blood_b + clamp_i32((light_dot * 20) / 120, 0, 16)
+    } else {
+        blood_b - clamp_i32(((-light_dot) * 6) / 100, 0, 5)
+    }
+
+    // Meniscus edge darkening where fluid meets glass.
+    let slope_mag = (if gx < 0 { -gx } else { gx }) + (if gy < 0 { -gy } else { gy })
+    let edge_dark = if d < 92 && slope_mag > 18 {
+        clamp_i32((slope_mag - 18) / 2, 0, 34)
+    } else {
+        0
+    }
+
+    let lit_r = clamp_i32(rim_r - edge_dark, 10, 238)
+    let lit_g = clamp_i32(rim_g - (edge_dark / 3), 0, 48)
+    let lit_b = clamp_i32(rim_b - (edge_dark / 3), 0, 56)
+
+    // Beer-Lambert tinted transmission of the underlying monitor pixel.
+    let trans_r = (bg_r * 205) / 255
+    let trans_g = (bg_g * 52) / 255
+    let trans_b = (bg_b * 58) / 255
+
+    let inv_b = 255 - blend
+    let out_r = (trans_r * inv_b + lit_r * blend) / 255
+    let out_g = (trans_g * inv_b + lit_g * blend) / 255
+    let out_b = (trans_b * inv_b + lit_b * blend) / 255
+
+    // Crisp wet-glass specular highlight on swollen bulbs & wet rivulet ridges.
+    let final_r = out_r
+    let final_g = out_g
+    let final_b = out_b
+    if light_dot > 15 && d > 75 {
+        let s = clamp_i32(light_dot - 15, 0, 58)
+        let s2 = (s * s) / 58
+        let spec = clamp_i32((s2 * s * 245) / (58 * 58), 0, 240)
+        let spec_mask = clamp_i32((d - 75) * 255 / 110, 0, 255)
+        let sp = (spec * spec_mask) / 255
+        final_r = out_r + ((255 - out_r) * sp) / 255
+        final_g = out_g + ((222 - out_g) * sp) / 255
+        final_b = out_b + ((226 - out_b) * sp) / 255
+    }
+
+    pack_bgra(final_r, final_g, final_b)
+}
+
+/// Re-shades only the dirty rectangle [x0..=x1, y0..=y1] with 2px normal-map halo.
+pub fn BloodSim.reshade_region(mut sim: BloodSim, rx0: i32, ry0: i32, rx1: i32, ry1: i32) {
+    let w_i = sim.width.to_i32()
+    let h_i = sim.height.to_i32()
+    let x0 = clamp_i32(rx0 - 2, 0, w_i - 1)
+    let y0 = clamp_i32(ry0 - 2, 0, h_i - 1)
+    let x1 = clamp_i32(rx1 + 2, 0, w_i - 1)
+    let y1 = clamp_i32(ry1 + 2, 0, h_i - 1)
+    if x0 > x1 || y0 > y1 {
+        return
+    }
+
+    let w_u = sim.width.to_u64()
+    let dark = sim.use_dark_bg
+    let y = y0
+    while y <= y1 {
+        let ym1 = if y > 0 { y - 1 } else { 0 }
+        let yp1 = if y + 1 < h_i { y + 1 } else { h_i - 1 }
+        let row = y.to_u64() * w_u
+        let row_up = ym1.to_u64() * w_u
+        let row_dn = yp1.to_u64() * w_u
+
+        let x = x0
+        while x <= x1 {
+            let xu = x.to_u64()
+            let idx = row + xu
+            let d = sim.depth[idx].to_i32()
+            if d == 0 {
+                sim.frame[idx] = if dark { sim.dark_bg[idx] } else { sim.desktop_bg[idx] }
+            } else {
+                let xm1 = (if x > 0 { x - 1 } else { 0 }).to_u64()
+                let xp1 = (if x + 1 < w_i { x + 1 } else { w_i - 1 }).to_u64()
+
+                let gx = sim.depth[row + xm1].to_i32() - sim.depth[row + xp1].to_i32()
+                let gy = sim.depth[row_up + xu].to_i32() - sim.depth[row_dn + xu].to_i32()
+
+                // Subtle liquid-lens optical refraction of the desktop image underneath.
+                let sx = clamp_i32(x + (gx / 28), 0, w_i - 1).to_u64()
+                let sy = clamp_i32(y + (gy / 28), 0, h_i - 1).to_u64()
+                let sidx = sy * w_u + sx
+                let bg_px = if dark { sim.dark_bg[sidx] } else { sim.desktop_bg[sidx] }
+                sim.frame[idx] = shade_blood_pixel(bg_px, d, gx, gy)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Stamps a smooth rounded fluid dome into `depth` and re-shades its bounding box.
+priv fn stamp_dome(mut sim: BloodSim, cx: f32, cy: f32, radius: f32, peak_depth: u8, relax_old: bool) {
+    if radius <= 0.4 {
+        return
+    }
+    let w_i = sim.width.to_i32()
+    let h_i = sim.height.to_i32()
+    let r_ceil = std.f32.ceil(radius + 1.0).to_i32()
+    let ix = cx.to_i32()
+    let iy = cy.to_i32()
+    let x0 = clamp_i32(ix - r_ceil, 0, w_i - 1)
+    let x1 = clamp_i32(ix + r_ceil, 0, w_i - 1)
+    let y0 = clamp_i32(iy - r_ceil, 0, h_i - 1)
+    let y1 = clamp_i32(iy + r_ceil, 0, h_i - 1)
+    if x0 > x1 || y0 > y1 {
+        return
+    }
+
+    let r2 = radius * radius
+    let peak_f = peak_depth.to_f32()
+    let w_u = sim.width.to_u64()
+    let changed = false
+
+    let y = y0
+    while y <= y1 {
+        let dy = y.to_f32() - cy
+        let dy2 = dy * dy
+        let row = y.to_u64() * w_u
+        let x = x0
+        while x <= x1 {
+            let dx = x.to_f32() - cx
+            let d2 = dx * dx + dy2
+            if d2 < r2 {
+                // Spherical fluid dome profile sqrt(1 - (r/R)^2) for curved specular normals.
+                let t = 1.0 - (d2 / r2)
+                let profile = std.f32.sqrt(t)
+                let target = (peak_f * profile).to_u8()
+                let idx = row + x.to_u64()
+                let cur = sim.depth[idx]
+                if target > cur {
+                    sim.depth[idx] = target
+                    changed = true
+                } else if relax_old && cur > target && target > 75 {
+                    // Gently flatten trailing bulb peak behind a moving droplet head
+                    // so the plump highlight visibly travels downward with the tip!
+                    let blended = ((cur.to_u32() * 3 + target.to_u32()) / 4).to_u8()
+                    if blended != cur {
+                        sim.depth[idx] = blended
+                        changed = true
+                    }
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+
+    if changed {
+        sim.reshade_region(x0, y0, x1, y1)
+    }
+}
+
+/// Stamps an elongated teardrop droplet shape (tapered upper tail + plump rounded bottom bulb).
+priv fn stamp_teardrop(mut sim: BloodSim, cx: f32, cy: f32, rx: f32, ry: f32, peak_depth: u8) {
+    if rx <= 0.5 || ry <= 0.5 {
+        return
+    }
+    let w_i = sim.width.to_i32()
+    let h_i = sim.height.to_i32()
+    let x0 = clamp_i32((cx - rx - 2.0).to_i32(), 0, w_i - 1)
+    let x1 = clamp_i32((cx + rx + 2.0).to_i32(), 0, w_i - 1)
+    let y0 = clamp_i32((cy - ry * 1.45 - 2.0).to_i32(), 0, h_i - 1)
+    let y1 = clamp_i32((cy + ry + 2.0).to_i32(), 0, h_i - 1)
+    if x0 > x1 || y0 > y1 {
+        return
+    }
+
+    let peak_f = peak_depth.to_f32()
+    let w_u = sim.width.to_u64()
+    let changed = false
+
+    let y = y0
+    while y <= y1 {
+        let ny = (y.to_f32() - cy) / ry
+        if ny >= -1.45 && ny <= 1.0 {
+            // Taper width smoothly toward the upper tail (ny < 0).
+            let width_factor = if ny < 0.0 {
+                std.f32.max(0.18, 1.0 + ny * 0.56)
+            } else {
+                1.0
+            }
+            let local_rx = rx * width_factor
+            let ny_scaled = if ny < 0.0 { ny / 1.45 } else { ny }
+            let row = y.to_u64() * w_u
+
+            let x = x0
+            while x <= x1 {
+                let nx = (x.to_f32() - cx) / local_rx
+                let r2 = nx * nx + ny_scaled * ny_scaled
+                if r2 < 1.0 {
+                    let profile = std.f32.sqrt(1.0 - r2)
+                    let target = (peak_f * profile).to_u8()
+                    let idx = row + x.to_u64()
+                    if target > sim.depth[idx] {
+                        sim.depth[idx] = target
+                        changed = true
+                    }
+                }
+                x += 1
+            }
+        }
+        y += 1
+    }
+
+    if changed {
+        sim.reshade_region(x0, y0, x1, y1)
+    }
+}
+
+priv fn advance_top_crest(mut sim: BloodSim, dt: f32) {
+    let max_crest = std.f32.min(92.0, sim.height.to_f32() * 0.13)
+    if sim.crest_base < max_crest {
+        sim.crest_base = std.f32.min(max_crest, sim.crest_base + dt * 4.4)
+    }
+
+    let w_u = sim.width.to_u64()
+    let h_i = sim.height.to_i32()
+    let max_dirty_y: i32 = 0
+    let any_changed = false
+
+    for x in 0..w_u {
+        let xf = x.to_f32()
+        // Layered scalloped crimson lobes hanging along the top bezel.
+        let lobe = 0.50
+            + 0.26 * std.f32.sin(xf * 0.015 + 0.4)
+            + 0.16 * std.f32.sin(xf * 0.041 + 1.9)
+            + 0.11 * std.f32.cos(xf * 0.087 + 0.7)
+        let target_y = sim.crest_base * (0.38 + lobe * 1.25)
+        let old_y = sim.crest_y[x]
+        if target_y > old_y + 0.25 {
+            sim.crest_y[x] = target_y
+            let y_start = clamp_i32(old_y.to_i32() - 4, 0, h_i - 1)
+            let y_end = clamp_i32(std.f32.ceil(target_y).to_i32() + 1, 0, h_i - 1)
+            let y = y_start
+            while y <= y_end {
+                let edge_dist = target_y - y.to_f32()
+                if edge_dist > 0.0 {
+                    let t = std.f32.min(1.0, edge_dist / 12.0)
+                    let d_val = (std.f32.sqrt(t) * 244.0).to_u8()
+                    let idx = y.to_u64() * w_u + x
+                    if d_val > sim.depth[idx] {
+                        sim.depth[idx] = d_val
+                        any_changed = true
+                        if y > max_dirty_y {
+                            max_dirty_y = y
+                        }
+                    }
+                }
+                y += 1
+            }
+        }
+    }
+
+    if any_changed {
+        sim.reshade_region(0, 0, (sim.width - 1).to_i32(), max_dirty_y)
+    }
+}
+
+/// Accumulates a wide, smoothly curved crimson pool along the bottom bezel where drips land.
+priv fn add_bottom_pool(mut sim: BloodSim, cx: f32, amount: f32, spread: f32) {
+    let w_i = sim.width.to_i32()
+    let h_i = sim.height.to_i32()
+    let w_u = sim.width.to_u64()
+    let max_pool = std.f32.min(54.0, sim.height.to_f32() * 0.08)
+    let wide = std.f32.max(48.0, spread)
+    let x0 = clamp_i32((cx - wide).to_i32(), 0, w_i - 1)
+    let x1 = clamp_i32((cx + wide).to_i32(), 0, w_i - 1)
+    let min_dirty_y = h_i - 1
+    let any_changed = false
+
+    let x = x0
+    while x <= x1 {
+        let dx = (x.to_f32() - cx) / wide
+        // Smooth cosine lobe (0.5 + 0.5*cos(pi*dx)) for a soft organic puddle contour.
+        let lobe = 0.5 + 0.5 * std.f32.cos(dx * std.f32.PI)
+        let xu = x.to_u64()
+        let old_h = sim.pool_h[xu]
+        let new_h = std.f32.min(max_pool, old_h + amount * lobe * lobe)
+        if new_h > old_h + 0.12 {
+            sim.pool_h[xu] = new_h
+            let top_y = clamp_i32(h_i - 1 - std.f32.ceil(new_h).to_i32(), 0, h_i - 1)
+            let y = top_y
+            while y < h_i {
+                let from_surface = (y - top_y).to_f32() + 0.4
+                let t = std.f32.min(1.0, from_surface / 14.0)
+                let d_val = (std.f32.sqrt(t) * 242.0).to_u8()
+                let idx = y.to_u64() * w_u + xu
+                if d_val > sim.depth[idx] {
+                    sim.depth[idx] = d_val
+                    any_changed = true
+                    if y < min_dirty_y {
+                        min_dirty_y = y
+                    }
+                }
+                y += 1
+            }
+        }
+        x += 1
+    }
+
+    if any_changed {
+        sim.reshade_region(x0, min_dirty_y, x1, h_i - 1)
+    }
+}
+
+/// Gently flattens excess bulb peak in the wake behind a moving droplet head
+/// so the plump swollen tip stays visually distinct from its narrower wet stem.
+priv fn relax_wake(mut sim: BloodSim, cx: f32, cy: f32, radius: f32, target_cap: u8) {
+    let w_i = sim.width.to_i32()
+    let h_i = sim.height.to_i32()
+    let r_ceil = std.f32.ceil(radius + 1.0).to_i32()
+    let ix = cx.to_i32()
+    let iy = cy.to_i32()
+    let x0 = clamp_i32(ix - r_ceil, 0, w_i - 1)
+    let x1 = clamp_i32(ix + r_ceil, 0, w_i - 1)
+    let y0 = clamp_i32(iy - r_ceil, 0, h_i - 1)
+    let y1 = clamp_i32(iy + r_ceil, 0, h_i - 1)
+    if x0 > x1 || y0 > y1 {
+        return
+    }
+    let w_u = sim.width.to_u64()
+    let changed = false
+    let y = y0
+    while y <= y1 {
+        let row = y.to_u64() * w_u
+        let x = x0
+        while x <= x1 {
+            let idx = row + x.to_u64()
+            let cur = sim.depth[idx]
+            if cur > target_cap {
+                let next = target_cap
+                if next != cur {
+                    sim.depth[idx] = next
+                    changed = true
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    if changed {
+        sim.reshade_region(x0, y0, x1, y1)
+    }
+}
+
+priv fn spawn_drop(mut sim: BloodSim, x: f32, y: f32, radius: f32) {
+    for i in 0..sim.drops.len() {
+        if !sim.drops[i].active {
+            sim.drops[i] = Drop {
+                active: true
+                x: x
+                y: y
+                prev_y: y
+                vy: sim.rng.range_f32(35.0, 95.0)
+                radius: std.f32.clamp(radius * 0.62, 2.0, 6.2)
+                trail_strength: sim.rng.range_f32(85.0, 145.0).to_u8()
+            }
+            return
+        }
+    }
+}
+
+/// Advances the blood simulation by `dt` seconds (clamped for stability)
+/// and updates only the modified regions of `sim.frame`.
+pub fn BloodSim.step(mut sim: BloodSim, raw_dt: f32) {
+    let dt = std.f32.clamp(raw_dt, 0.001, 0.05)
+    sim.elapsed += dt
+
+    advance_top_crest(mut sim, dt)
+
+    let hf = sim.height.to_f32()
+    let wf = sim.width.to_f32()
+    let count = sim.drips.len()
+
+    // 1. Advance viscous rivulets.
+    for i in 0..count {
+        let d = sim.drips[i]
+        if d.delay > 0.0 {
+            d.delay -= dt
+            sim.drips[i] = d
+            continue
+        }
+
+        if d.head_y < d.max_y {
+            // Stick-slip surface tension pulsing: thick fluid gathers mass then surges.
+            d.pulse_phase += dt * d.pulse_freq
+            let surge = 0.58 + 0.42 * std.f32.sin(d.pulse_phase)
+            let progress = std.f32.clamp(d.head_y / std.f32.max(1.0, d.max_y), 0.0, 1.0)
+            // Slow slightly as a non-bottom rivulet nears coagulation.
+            let drag = if d.max_y < hf { 1.0 - progress * 0.72 } else { 1.0 + progress * 0.28 }
+            let speed = std.f32.max(8.0, d.base_speed * (0.35 + surge * 0.95) * drag)
+
+            let prev_y = d.head_y
+            d.head_y += speed * dt
+            let cur_x = std.f32.clamp(
+                d.base_x + std.f32.sin(d.head_y * d.wobble_freq + d.phase) * d.wobble_amp,
+                2.0,
+                std.f32.max(3.0, wf - 2.0)
+            )
+
+            // Stamp neck along the newly covered vertical segment.
+            let dy = d.head_y - prev_y
+            let steps = std.f32.max(1.0, std.f32.ceil(dy / std.f32.max(1.5, d.radius * 0.45))).to_i32()
+            let s: i32 = 0
+            while s < steps {
+                let frac = (s.to_f32() + 1.0) / steps.to_f32()
+                let sy = prev_y + dy * frac
+                let sx = std.f32.clamp(
+                    d.base_x + std.f32.sin(sy * d.wobble_freq + d.phase) * d.wobble_amp,
+                    2.0,
+                    std.f32.max(3.0, wf - 2.0)
+                )
+                let neck_r = d.radius * (0.58 + 0.12 * std.f32.sin(sy * 0.07 + d.phase))
+                let neck_depth: u8 = if d.wave == 0 { 166 } else { 184 }
+                stamp_dome(mut sim, sx, sy, neck_r, neck_depth, true)
+                s += 1
+            }
+
+            // Relax wake just behind the advancing droplet so the tip swells vividly.
+            let wake_y = d.head_y - d.radius * 1.35
+            if wake_y > 0.0 {
+                let wake_x = std.f32.clamp(
+                    d.base_x + std.f32.sin(wake_y * d.wobble_freq + d.phase) * d.wobble_amp,
+                    2.0,
+                    std.f32.max(3.0, wf - 2.0)
+                )
+                relax_wake(mut sim, wake_x, wake_y, d.radius * 1.15, 178)
+            }
+
+            // Stamp the swollen teardrop bulb at the leading tip.
+            let bulb_rx = d.radius * d.bulb_scale * 0.96
+            let bulb_ry = d.radius * d.bulb_scale * 1.24
+            stamp_teardrop(mut sim, cur_x, d.head_y, bulb_rx, bulb_ry, 252)
+
+            // Feed the bottom crimson pool as rivulets reach the lower bezel.
+            if d.head_y >= hf - 6.0 && prev_y < hf - 6.0 {
+                add_bottom_pool(mut sim, cur_x, d.radius * 1.15, d.radius * 14.0)
+            }
+        } else {
+            // Rivulet reached its limit: swell briefly, maybe detach a falling bead, then recycle.
+            d.stall_timer += dt
+            if !d.spawned_drop && d.head_y < hf - 20.0 && d.stall_timer > 0.35 {
+                d.spawned_drop = true
+                let tip_x = std.f32.clamp(
+                    d.base_x + std.f32.sin(d.head_y * d.wobble_freq + d.phase) * d.wobble_amp,
+                    2.0,
+                    std.f32.max(3.0, wf - 2.0)
+                )
+                spawn_drop(mut sim, tip_x, d.head_y + d.radius * 0.7, d.radius)
+            }
+            if d.stall_timer > 2.2 || d.head_y > hf + 30.0 {
+                d = make_drip(mut sim.rng, sim.width, sim.height, i, count, false, sim.wave_count)
+            }
+        }
+        sim.drips[i] = d
+    }
+
+    // 2. Advance detached falling droplets.
+    let gravity = 520.0 * std.f32.max(0.6, hf / 900.0)
+    for i in 0..sim.drops.len() {
+        let dr = sim.drops[i]
+        if !dr.active {
+            continue
+        }
+        dr.prev_y = dr.y
+        dr.vy = std.f32.min(980.0, dr.vy + gravity * dt)
+        dr.y += dr.vy * dt
+
+        let dy = dr.y - dr.prev_y
+        let steps = std.f32.max(1.0, std.f32.ceil(dy / 0.85)).to_i32()
+        let s: i32 = 0
+        while s < steps {
+            let frac = (s.to_f32() + 1.0) / steps.to_f32()
+            let sy = dr.prev_y + dy * frac
+            let streak_r = std.f32.max(1.8, dr.radius * 0.66)
+            stamp_dome(mut sim, dr.x, sy, streak_r, 178, false)
+            s += 1
+        }
+        if dr.vy < 185.0 {
+            stamp_teardrop(mut sim, dr.x, dr.y, dr.radius * 0.85, dr.radius * 1.15, 224)
+        }
+
+        if dr.y >= hf - 4.0 && dr.prev_y < hf - 4.0 {
+            add_bottom_pool(mut sim, dr.x, dr.radius * 0.9, dr.radius * 11.0)
+        }
+        if dr.y > hf + dr.radius * 3.0 {
+            dr.active = false
+        }
+        sim.drops[i] = dr
+    }
+}
+
+/// Counts how many pixels currently have blood coverage (useful for tests & metrics).
+pub fn BloodSim.covered_pixels(sim: BloodSim) -> u64 {
+    let count: u64 = 0
+    for i in 0..sim.depth.len() {
+        if sim.depth[i] > 0 {
+            count += 1
+        }
+    }
+    count
+}

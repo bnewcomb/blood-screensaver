@@ -1,0 +1,93 @@
+namespace blood_screensaver
+
+test "parses default fullscreen and Windows screensaver flags" {
+    let c0 = parse_launch_args([])
+    assert c0.mode is .Fullscreen
+    assert !c0.dark_backdrop
+
+    let c1 = parse_launch_args(["/S", "/dark"])
+    assert c1.mode is .Fullscreen
+    assert c1.dark_backdrop
+
+    let c2 = parse_launch_args(["/p", "123456"])
+    assert c2.mode is .Preview { parent_hwnd: 123456 }
+
+    let c3 = parse_launch_args(["/c:9876"])
+    assert c3.mode is .Config { parent_hwnd: 9876 }
+
+    let c4 = parse_launch_args(["--window"])
+    assert c4.mode is .Windowed
+
+    let c5 = parse_launch_args(["--dump-frame", "out.bmp", "--frames", "90", "--seed", "42"])
+    assert c5.mode is .DumpFrame
+    assert c5.dump_path == "out.bmp"
+    assert c5.dump_frames == 90
+    assert c5.seed == 42
+}
+
+test "PRNG is deterministic and stays in [0, 1)" {
+    let a = Rng.from_seed(1337)
+    let b = Rng.from_seed(1337)
+    for _ in 0..32 {
+        let va = a.next_f32()
+        let vb = b.next_f32()
+        assert va == vb
+        assert va >= 0.0
+        assert va < 1.0
+    }
+}
+
+test "blood simulation drips downward and renders glossy crimson pixels" {
+    let sim = BloodSim.new(72, 56, 42, true)
+    assert sim.covered_pixels() == 0
+
+    for _ in 0..30 {
+        sim.step(1.0 / 30.0)
+    }
+
+    let covered = sim.covered_pixels()
+    assert covered > 120
+
+    // Verify blood pixels are crimson-dominant (R significantly higher than G and B).
+    let crimson_hits: u64 = 0
+    for i in 0..sim.depth.len() {
+        if sim.depth[i] > 120 {
+            let px = sim.frame[i]
+            let b = px & 0xff
+            let g = (px >> 8) & 0xff
+            let r = (px >> 16) & 0xff
+            if r > g + 35 && r > b + 35 {
+                crimson_hits += 1
+            }
+        }
+    }
+    assert crimson_hits > 60
+}
+
+test "reset clears blood coverage and surge spawns active drips" {
+    let sim = BloodSim.new(64, 48, 7, true)
+    for _ in 0..20 {
+        sim.step(1.0 / 30.0)
+    }
+    assert sim.covered_pixels() > 40
+
+    sim.reset()
+    assert sim.covered_pixels() == 0
+
+    sim.trigger_surge()
+    for _ in 0..20 {
+        sim.step(1.0 / 30.0)
+    }
+    assert sim.covered_pixels() > 30
+}
+
+test "BMP encoder writes valid 24-bit header and expected size" {
+    let sim = BloodSim.new(48, 36, 99, true)
+    for _ in 0..15 {
+        sim.step(1.0 / 30.0)
+    }
+    let bmp = encode_bmp_24(sim.frame, sim.width, sim.height)
+    assert bmp.len() == 54 + 48 * 36 * 3
+    assert bmp[0] == 'B'
+    assert bmp[1] == 'M'
+}

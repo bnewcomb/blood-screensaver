@@ -1,0 +1,101 @@
+namespace blood_screensaver
+
+@derive(Copy, Eq)
+pub enum RunMode {
+    Fullscreen
+    Preview { parent_hwnd: u64 }
+    Config { parent_hwnd: u64 }
+    Windowed
+    DumpFrame
+}
+
+pub struct LaunchConfig {
+    pub mode: RunMode = .Fullscreen
+    pub dark_backdrop: bool = false
+    pub dump_path: str = "blood_preview.bmp"
+    pub dump_width: u32 = 1280
+    pub dump_height: u32 = 720
+    pub dump_frames: u32 = 240
+    pub seed: u64 = 0
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn eq_icase(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn starts_with_icase(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_hwnd(s: str) -> u64 {
+    let t = s.trim()
+    std.num.parse_u64(t) ?? 0
+}
+
+/// Parses standard Windows screensaver flags (/s, /p <hwnd>, /c, /c:<hwnd>)
+/// as well as interactive windowed mode (/w, --window), dark backdrop (--dark),
+/// and headless BMP preview dumping (--dump-frame <path>).
+pub fn parse_launch_args(args: Vec<str>) -> LaunchConfig {
+    let cfg = LaunchConfig {}
+    let n = args.len()
+    let i: u64 = 0
+    while i < n {
+        let a = args[i]
+        if eq_icase(a, "/s") || eq_icase(a, "-s") || eq_icase(a, "--fullscreen") {
+            cfg.mode = .Fullscreen
+        } else if eq_icase(a, "/w") || eq_icase(a, "-w") || eq_icase(a, "--window") || eq_icase(a, "--windowed") {
+            cfg.mode = .Windowed
+        } else if eq_icase(a, "/dark") || eq_icase(a, "--dark") {
+            cfg.dark_backdrop = true
+        } else if eq_icase(a, "/p") || eq_icase(a, "-p") || eq_icase(a, "/l") || eq_icase(a, "-l") {
+            let hwnd: u64 = if i + 1 < n {
+                i += 1
+                parse_hwnd(args[i])
+            } else {
+                0
+            }
+            cfg.mode = .Preview { parent_hwnd: hwnd }
+        } else if starts_with_icase(a, "/p:") || starts_with_icase(a, "-p:") {
+            let tail: view str = a[3..]
+            cfg.mode = .Preview { parent_hwnd: parse_hwnd(tail.to_owned()) }
+        } else if eq_icase(a, "/c") || eq_icase(a, "-c") {
+            cfg.mode = .Config { parent_hwnd: 0 }
+        } else if starts_with_icase(a, "/c:") || starts_with_icase(a, "-c:") {
+            let tail: view str = a[3..]
+            cfg.mode = .Config { parent_hwnd: parse_hwnd(tail.to_owned()) }
+        } else if eq_icase(a, "--dump-frame") {
+            cfg.mode = .DumpFrame
+            if i + 1 < n {
+                i += 1
+                cfg.dump_path = args[i].clone()
+            }
+        } else if eq_icase(a, "--frames") && i + 1 < n {
+            i += 1
+            let parsed = std.num.parse_u64(args[i]) ?? 240
+            if parsed > 0 && parsed <= 10_000 {
+                cfg.dump_frames = parsed.to_u32()
+            }
+        } else if eq_icase(a, "--seed") && i + 1 < n {
+            i += 1
+            cfg.seed = std.num.parse_u64(args[i]) ?? 0
+        }
+        i += 1
+    }
+    cfg
+}

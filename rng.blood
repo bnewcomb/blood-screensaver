@@ -1,0 +1,32 @@
+namespace blood_screensaver
+
+/// Fast deterministic SplitMix64 PRNG for organic drip variation and tests.
+@derive(Copy, Eq)
+pub struct Rng {
+    pub state: u64
+}
+
+pub fn Rng.from_seed(seed: u64) -> Rng {
+    let s: u64 = if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed }
+    Rng { state: s }
+}
+
+@overflow(wrap)
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.state += 0x9e37_79b9_7f4a_7c15
+    let z: u64 = r.state
+    let z1: u64 = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    let z2: u64 = (z1 ^ (z1 >> 27)) * 0x94d0_49bb_1331_11eb
+    z2 ^ (z2 >> 31)
+}
+
+/// Uniform float in [0.0, 1.0).
+pub fn Rng.next_f32(mut r: Rng) -> f32 {
+    let bits: u64 = r.next_u64() >> 40
+    bits.to_f32() / 16_777_216.0
+}
+
+/// Uniform float in [lo, hi).
+pub fn Rng.range_f32(mut r: Rng, lo: f32, hi: f32) -> f32 {
+    lo + r.next_f32() * (hi - lo)
+}

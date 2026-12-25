@@ -1,0 +1,108 @@
+namespace blood_screensaver
+
+priv fn resolve_seed(explicit_seed: u64) -> u64 needs { std.sys.Clock } {
+    if explicit_seed != 0 {
+        return explicit_seed
+    }
+    let now = std.sys.Clock.now()
+    if now != 0 { now } else { 0x517c_c1b7_2722_0a95 }
+}
+
+priv fn run_dump_frame(cfg: LaunchConfig, seed: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let sim = BloodSim.new(cfg.dump_width, cfg.dump_height, seed, true)
+    let f: u32 = 0
+    while f < cfg.dump_frames {
+        sim.step(1.0 / 60.0)
+        f += 1
+    }
+    let bmp_bytes = encode_bmp_24(sim.frame, sim.width, sim.height)
+    let ok = try {
+        std.sys.Fs.write(cfg.dump_path, bmp_bytes)?
+        std.sys.Stdio.write_out("Wrote ${cfg.dump_path} (${sim.width}x${sim.height}, ${sim.covered_pixels()} blood pixels)\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok { 0 } else { 1 }
+}
+
+priv fn run_windowed_host(cfg: LaunchConfig, seed: u64) -> u8 needs { WinHost } {
+    let host_mode = match cfg.mode {
+        .Fullscreen => HOST_MODE_FULLSCREEN
+        .Preview { .. } => HOST_MODE_PREVIEW
+        .Windowed => HOST_MODE_WINDOWED
+        .Config { parent_hwnd } => {
+            let _ = WinHost.show_config(parent_hwnd)
+            return 0
+        }
+        .DumpFrame => return 0
+    }
+
+    let parent_hwnd: u64 = match cfg.mode {
+        .Preview { parent_hwnd } => parent_hwnd
+        .Config { parent_hwnd } => parent_hwnd
+        _ => 0
+    }
+
+    let capture_flag: i32 = if cfg.dark_backdrop { 0 } else { 1 }
+    if WinHost.init(host_mode, parent_hwnd, capture_flag) == 0 {
+        return 2
+    }
+    defer WinHost.shutdown()
+
+    let w = WinHost.width()
+    let h = WinHost.height()
+    let has_cap = WinHost.has_capture() != 0
+    let start_dark = cfg.dark_backdrop || !has_cap || host_mode == HOST_MODE_PREVIEW
+
+    let sim = BloodSim.new(w, h, seed, start_dark)
+    if has_cap {
+        let _ = WinHost.copy_bg(mut sim.desktop_bg)
+    }
+    sim.sync_initial_frame()
+    let _ = WinHost.present(sim.frame)
+
+    let last_ms = WinHost.ticks_ms()
+    loop {
+        let ev = WinHost.poll()
+        if ev == HOST_POLL_QUIT {
+            break
+        }
+        if ev == HOST_POLL_RESET {
+            sim.reset()
+        } else if ev == HOST_POLL_TOGGLE_BG {
+            sim.toggle_backdrop()
+        } else if ev == HOST_POLL_SURGE {
+            sim.trigger_surge()
+        }
+
+        let now_ms = WinHost.ticks_ms()
+        let delta_ms = if now_ms >= last_ms { now_ms - last_ms } else { 16 }
+        last_ms = now_ms
+
+        let dt = delta_ms.to_f32() / 1000.0
+        sim.step(dt)
+        let _ = WinHost.present(sim.frame)
+
+        // Pace to ~60 FPS (16 ms per frame) without busy-spinning CPU.
+        let frame_end = WinHost.ticks_ms()
+        let spent = if frame_end >= now_ms { frame_end - now_ms } else { 0 }
+        if spent < 16 {
+            WinHost.sleep_ms((16 - spent).to_u32())
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    let cfg = parse_launch_args(args)
+    let seed = resolve_seed(cfg.seed)
+
+    if cfg.mode is .DumpFrame {
+        return run_dump_frame(cfg, seed)
+    }
+    provide { WinHost } {
+        run_windowed_host(cfg, seed)
+    }
+}

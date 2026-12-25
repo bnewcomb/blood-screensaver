@@ -1,0 +1,26 @@
+namespace blood_screensaver
+
+pub const HOST_MODE_FULLSCREEN: i32 = 0
+pub const HOST_MODE_PREVIEW: i32 = 1
+pub const HOST_MODE_WINDOWED: i32 = 2
+
+pub const HOST_POLL_QUIT: i32 = 0
+pub const HOST_POLL_CONTINUE: i32 = 1
+pub const HOST_POLL_RESET: i32 = 2
+pub const HOST_POLL_TOGGLE_BG: i32 = 3
+pub const HOST_POLL_SURGE: i32 = 4
+
+/// Thin Win32 window, desktop capture, and DIB presentation boundary.
+pub extern service WinHost {
+    fn init(mode: i32, parent_hwnd: u64, capture_desktop: i32) -> i32 = "bs_host_init";
+    fn width() -> u32 = "bs_host_width";
+    fn height() -> u32 = "bs_host_height";
+    fn has_capture() -> u32 = "bs_host_has_capture";
+    fn copy_bg(mut dst: [u32]) -> u32 = "bs_host_copy_bg";
+    fn present(src: [u32]) -> i32 = "bs_host_present";
+    fn poll() -> i32 = "bs_host_poll";
+    fn ticks_ms() -> u64 = "bs_host_ticks_ms";
+    fn sleep_ms(ms: u32) = "bs_host_sleep_ms";
+    fn show_config(parent_hwnd: u64) -> i32 = "bs_host_show_config";
+    fn shutdown() = "bs_host_shutdown";
+}
