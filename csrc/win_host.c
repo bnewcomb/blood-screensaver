@@ -473,13 +473,13 @@ void bs_host_sleep_ms(uint32_t ms) {
 
 // ---- Settings ----
 // Value order matches Settings.to_values in settings.blood.
-#define BS_SLIDER_COUNT 3
-#define BS_SETTING_DARK 3
-#define BS_SETTING_COUNT 4
+#define BS_SLIDER_COUNT 4
+#define BS_SETTING_DARK 4
+#define BS_SETTING_COUNT 5
 
 static const wchar_t *BS_REG_KEY = L"Software\\BloodDrip";
 static const wchar_t *BS_REG_NAMES[BS_SETTING_COUNT] = {
-    L"Amount", L"Speed", L"Thickness", L"DarkBackdrop"
+    L"Amount", L"Speed", L"Thickness", L"Pool", L"DarkBackdrop"
 };
 
 // Overwrites only the values that are saved; the caller supplies defaults.
@@ -511,8 +511,8 @@ int32_t bs_host_save_settings(const int32_t *values, size_t len) {
 #define BS_ID_DARK   300
 
 typedef struct {
-    int32_t min;
-    int32_t max;
+    const int32_t *mins;
+    const int32_t *maxs;
     int32_t *values;
 } BsConfig;
 
@@ -530,8 +530,8 @@ static INT_PTR CALLBACK bs_config_proc(HWND dlg, UINT msg, WPARAM wparam, LPARAM
             SetWindowLongPtrW(dlg, DWLP_USER, (LONG_PTR)lparam);
             for (int i = 0; i < BS_SLIDER_COUNT; i++) {
                 HWND slider = GetDlgItem(dlg, BS_ID_SLIDER + i);
-                SendMessageW(slider, TBM_SETRANGE, FALSE, MAKELPARAM(cfg->min, cfg->max));
-                SendMessageW(slider, TBM_SETTICFREQ, 50, 0);
+                SendMessageW(slider, TBM_SETRANGE, FALSE, MAKELPARAM(cfg->mins[i], cfg->maxs[i]));
+                SendMessageW(slider, TBM_SETTICFREQ, (cfg->maxs[i] - cfg->mins[i]) / 3, 0);
                 SendMessageW(slider, TBM_SETLINESIZE, 0, 5);
                 SendMessageW(slider, TBM_SETPAGESIZE, 0, 25);
                 SendMessageW(slider, TBM_SETPOS, TRUE, cfg->values[i]);
@@ -596,8 +596,9 @@ static WORD *bs_put_control(WORD *p, DLGTEMPLATE *dlg, const wchar_t *cls, const
 }
 
 // Returns 1 with `values` updated when the user confirms, 0 when cancelled.
-int32_t bs_host_show_config(uint64_t parent_hwnd, int32_t min, int32_t max, int32_t *values, size_t len) {
-    if (values == NULL || len < BS_SETTING_COUNT) return 0;
+int32_t bs_host_show_config(uint64_t parent_hwnd, const int32_t *mins, size_t mins_len,
+                            const int32_t *maxs, size_t maxs_len, int32_t *values, size_t len) {
+    if (mins_len < BS_SLIDER_COUNT || maxs_len < BS_SLIDER_COUNT || len < BS_SETTING_COUNT) return 0;
     bs_enable_dpi_awareness();
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
@@ -607,7 +608,7 @@ int32_t bs_host_show_config(uint64_t parent_hwnd, int32_t min, int32_t max, int3
     DLGTEMPLATE *dlg = (DLGTEMPLATE *)storage;
     dlg->style = DS_SETFONT | DS_FIXEDSYS | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU;
     dlg->cx = 230;
-    dlg->cy = 116;
+    dlg->cy = 138;
     WORD *p = (WORD *)(dlg + 1);
     *p++ = 0; // no menu
     *p++ = 0; // default dialog class
@@ -616,7 +617,7 @@ int32_t bs_host_show_config(uint64_t parent_hwnd, int32_t min, int32_t max, int3
     p = bs_put_text(p, L"MS Shell Dlg");
 
     // '&' mnemonics on a label move focus to the control that follows it.
-    static const wchar_t *labels[BS_SLIDER_COUNT] = { L"&Amount", L"&Speed", L"&Thickness" };
+    static const wchar_t *labels[BS_SLIDER_COUNT] = { L"&Amount", L"&Speed", L"&Thickness", L"&Pool" };
     for (int i = 0; i < BS_SLIDER_COUNT; i++) {
         short y = (short)(8 + i * 22);
         p = bs_put_control(p, dlg, L"Static", labels[i], SS_LEFT, (WORD)-1, 8, y + 3, 42, 9);
@@ -625,13 +626,13 @@ int32_t bs_host_show_config(uint64_t parent_hwnd, int32_t min, int32_t max, int3
         p = bs_put_control(p, dlg, L"Static", L"", SS_RIGHT, (WORD)(BS_ID_VALUE + i), 196, y + 3, 26, 9);
     }
     p = bs_put_control(p, dlg, L"Button", L"&Dark background instead of the desktop",
-                       BS_AUTOCHECKBOX | WS_TABSTOP, BS_ID_DARK, 8, 76, 214, 10);
-    p = bs_put_control(p, dlg, L"Button", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK, 118, 95, 50, 14);
-    bs_put_control(p, dlg, L"Button", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL, 172, 95, 50, 14);
+                       BS_AUTOCHECKBOX | WS_TABSTOP, BS_ID_DARK, 8, 98, 214, 10);
+    p = bs_put_control(p, dlg, L"Button", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK, 118, 117, 50, 14);
+    bs_put_control(p, dlg, L"Button", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL, 172, 117, 50, 14);
 
     HWND owner = (HWND)(uintptr_t)parent_hwnd;
     if (!IsWindow(owner)) owner = NULL;
-    BsConfig cfg = { min, max, values };
+    BsConfig cfg = { mins, maxs, values };
     return DialogBoxIndirectParamW(GetModuleHandleW(NULL), dlg, owner, bs_config_proc, (LPARAM)&cfg) == 1;
 }
 

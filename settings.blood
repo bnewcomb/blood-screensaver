@@ -2,13 +2,18 @@ namespace blood_screensaver
 
 pub const SETTING_MIN: i32 = 50
 pub const SETTING_MAX: i32 = 200
+pub const POOL_MIN: i32 = 40
+pub const POOL_MAX: i32 = 100
 
-/// User-tunable look of the simulation. The scales are percentages; 100 is the stock look.
+/// User-tunable look of the simulation. Amount, speed and thickness are percentages of the
+/// stock look. Pool is the share of the screen blood may cover before old trails drain;
+/// at POOL_MAX they never do.
 @derive(Copy, Eq)
 pub struct Settings {
     pub amount: i32 = 100
     pub speed: i32 = 100
     pub thickness: i32 = 100
+    pub pool: i32 = 75
     pub dark_backdrop: bool = false
 }
 
@@ -16,10 +21,18 @@ priv fn clamp_setting(v: i32) -> i32 {
     clamp_i32(v, SETTING_MIN, SETTING_MAX)
 }
 
-/// Flattens settings into the order `WinHost` uses: amount, speed, thickness, dark.
-pub fn Settings.to_values(s: Settings) -> Vec<i32> {
-    [s.amount, s.speed, s.thickness, if s.dark_backdrop { 1 } else { 0 }]
+priv fn clamp_pool(v: i32) -> i32 {
+    clamp_i32(v, POOL_MIN, POOL_MAX)
 }
+
+/// Flattens settings into the order `WinHost` uses: amount, speed, thickness, pool, dark.
+pub fn Settings.to_values(s: Settings) -> Vec<i32> {
+    [s.amount, s.speed, s.thickness, s.pool, if s.dark_backdrop { 1 } else { 0 }]
+}
+
+/// Slider limits, in the same order as `to_values`.
+pub fn slider_mins() -> Vec<i32> { [SETTING_MIN, SETTING_MIN, SETTING_MIN, POOL_MIN] }
+pub fn slider_maxs() -> Vec<i32> { [SETTING_MAX, SETTING_MAX, SETTING_MAX, POOL_MAX] }
 
 /// Rebuilds settings from host values, clamping anything out of range.
 pub fn Settings.from_values(v: [i32]) -> Settings {
@@ -27,7 +40,8 @@ pub fn Settings.from_values(v: [i32]) -> Settings {
         amount: clamp_setting(v[0])
         speed: clamp_setting(v[1])
         thickness: clamp_setting(v[2])
-        dark_backdrop: v[3] != 0
+        pool: clamp_pool(v[3])
+        dark_backdrop: v[4] != 0
     }
 }
 
@@ -37,6 +51,7 @@ pub fn Settings.with_overrides(s: Settings, cfg: LaunchConfig) -> Settings {
         amount: clamp_setting(cfg.amount ?? s.amount)
         speed: clamp_setting(cfg.speed ?? s.speed)
         thickness: clamp_setting(cfg.thickness ?? s.thickness)
+        pool: clamp_pool(cfg.pool ?? s.pool)
         dark_backdrop: cfg.dark_backdrop ?? s.dark_backdrop
     }
 }

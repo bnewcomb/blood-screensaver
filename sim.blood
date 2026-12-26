@@ -1,5 +1,8 @@
 namespace blood_screensaver
 
+// Seconds for the drain to sweep the whole screen once.
+priv const DRAIN_PERIOD: f32 = 0.2
+
 @derive(Copy)
 pub struct Drip {
     pub base_x: f32
@@ -39,6 +42,11 @@ pub struct BloodSim {
     pub use_dark_bg: bool
     pub speed_scale: f32
     pub size_scale: f32
+    pub drain_y: i32
+    pub drain_due: f32
+    pub drain_step: u8
+    pub pool: i32
+    pub drain_covered: u64
     pub rng: Rng
     pub drips: Vec<Drip>
     pub drops: Vec<Drop>
@@ -206,6 +214,11 @@ pub fn BloodSim.new(width: u32, height: u32, seed: u64, use_dark_bg: bool, setti
         use_dark_bg: use_dark_bg
         speed_scale: settings.speed.to_f32() / 100.0
         size_scale: size_scale
+        drain_y: 0
+        drain_due: 0.0
+        drain_step: 0
+        pool: settings.pool
+        drain_covered: 0
         rng: rng
         drips: drips
         drops: drops
@@ -337,9 +350,10 @@ priv fn shade_blood_pixel(bg_px: u32, d: i32, gx: i32, gy: i32) -> u32 {
     let lit_b = clamp_i32(rim_b - (edge_dark / 3), 0, 56)
 
     // Beer-Lambert tinted transmission of the underlying monitor pixel.
-    let trans_r = (bg_r * 205) / 255
-    let trans_g = (bg_g * 52) / 255
-    let trans_b = (bg_b * 58) / 255
+    // Tint strength follows alpha so a thinning film fades out instead of popping.
+    let trans_r = (bg_r * (255 - (50 * alpha) / 255)) / 255
+    let trans_g = (bg_g * (255 - (203 * alpha) / 255)) / 255
+    let trans_b = (bg_b * (255 - (197 * alpha) / 255)) / 255
 
     let inv_b = 255 - blend
     let out_r = (trans_r * inv_b + lit_r * blend) / 255
@@ -459,7 +473,7 @@ priv fn stamp_dome(mut sim: BloodSim, cx: f32, cy: f32, radius: f32, peak_depth:
                     // Gently flatten trailing bulb peak behind a moving droplet head
                     // so the plump highlight visibly travels downward with the tip!
                     let blended = ((cur.to_u32() * 3 + target.to_u32()) / 4).to_u8()
-                    if blended != cur {
+                    if blended < cur && blended >= resting_depth(sim, x.to_u64(), y) {
                         sim.depth[idx] = blended
                         changed = true
                     }
@@ -560,8 +574,7 @@ priv fn advance_top_crest(mut sim: BloodSim, dt: f32) {
             while y <= y_end {
                 let edge_dist = target_y - y.to_f32()
                 if edge_dist > 0.0 {
-                    let t = std.f32.min(1.0, edge_dist / 12.0)
-                    let d_val = (std.f32.sqrt(t) * 244.0).to_u8()
+                    let d_val = crest_depth(edge_dist)
                     let idx = y.to_u64() * w_u + x
                     if d_val > sim.depth[idx] {
                         sim.depth[idx] = d_val
@@ -578,6 +591,78 @@ priv fn advance_top_crest(mut sim: BloodSim, dt: f32) {
 
     if any_changed {
         sim.reshade_region(0, 0, (sim.width - 1).to_i32(), max_dirty_y)
+    }
+}
+
+/// Curtain depth at `edge_dist` pixels above its lower edge.
+priv fn crest_depth(edge_dist: f32) -> u8 {
+    (std.f32.sqrt(std.f32.min(1.0, edge_dist / 12.0)) * 244.0).to_u8()
+}
+
+/// Pool depth at `rows` pixels below its surface.
+priv fn pool_depth(rows: i32) -> u8 {
+    (std.f32.sqrt(std.f32.min(1.0, (rows.to_f32() + 0.4) / 14.0)) * 242.0).to_u8()
+}
+
+/// Depth the curtain and pool hold at a pixel; trails drain down to this and no further.
+priv fn resting_depth(sim: BloodSim, x: u64, y: i32) -> u8 {
+    let edge_dist = sim.crest_y[x] - y.to_f32()
+    if edge_dist > 0.0 { return crest_depth(edge_dist) }
+    let pool_h = sim.pool_h[x]
+    let below_surface = y - (sim.height.to_i32() - 1 - std.f32.ceil(pool_h).to_i32())
+    if pool_h > 0.0 && below_surface >= 0 { pool_depth(below_surface) } else { 0 }
+}
+
+/// Depth removed per sweep. Climbs steeply around the `pool` coverage target, so any mix of
+/// settings levels off near it.
+priv fn drain_step_for(covered: u64, total: u64, pool: i32) -> u8 {
+    if pool >= POOL_MAX { return 0 }
+    let excess = covered.to_f32() / total.to_f32() - pool.to_f32() / 100.0
+    std.f32.clamp(4.0 + excess * 120.0, 0.0, 24.0).to_u8()
+}
+
+/// Thins old trails so coverage levels off instead of filling the screen. Sweeps a band of
+/// rows per step to spread the cost; the top curtain and bottom pool keep their shape.
+priv fn drain_trails(mut sim: BloodSim, dt: f32) {
+    let w_i = sim.width.to_i32()
+    let h_i = sim.height.to_i32()
+    let w_u = sim.width.to_u64()
+    sim.drain_due += sim.height.to_f32() * dt / DRAIN_PERIOD
+    let rows = clamp_i32(sim.drain_due.to_i32(), 0, h_i)
+    sim.drain_due -= rows.to_f32()
+
+    while rows > 0 {
+        let step = sim.drain_step
+        let y0 = sim.drain_y
+        let y1 = clamp_i32(y0 + rows, 0, h_i)
+        let changed = false
+        let y = y0
+        while y < y1 {
+            let row = y.to_u64() * w_u
+            for x in 0..w_u {
+                let cur = sim.depth[row + x]
+                if cur == 0 { continue }
+                sim.drain_covered += 1
+                let floor = resting_depth(sim, x, y)
+                let drained = if cur > step { cur - step } else { 0 }
+                let next = if drained > floor { drained } else { floor }
+                if next != cur {
+                    sim.depth[row + x] = next
+                    changed = true
+                }
+            }
+            y += 1
+        }
+        if changed {
+            sim.reshade_region(0, y0, w_i - 1, y1 - 1)
+        }
+        rows -= y1 - y0
+        sim.drain_y = y1
+        if y1 >= h_i {
+            sim.drain_y = 0
+            sim.drain_step = drain_step_for(sim.drain_covered, sim.depth.len(), sim.pool)
+            sim.drain_covered = 0
+        }
     }
 }
 
@@ -600,15 +685,15 @@ priv fn add_bottom_pool(mut sim: BloodSim, cx: f32, amount: f32, spread: f32) {
         let lobe = 0.5 + 0.5 * std.f32.cos(dx * std.f32.PI)
         let xu = x.to_u64()
         let old_h = sim.pool_h[xu]
-        let new_h = std.f32.min(max_pool, old_h + amount * lobe * lobe)
+        // Uneven limit so a full pool keeps a wavy surface.
+        let limit = max_pool * (0.8 + 0.2 * std.f32.sin(x.to_f32() * 0.013 + 1.1))
+        let new_h = std.f32.min(limit, old_h + amount * lobe * lobe)
         if new_h > old_h + 0.12 {
             sim.pool_h[xu] = new_h
             let top_y = clamp_i32(h_i - 1 - std.f32.ceil(new_h).to_i32(), 0, h_i - 1)
             let y = top_y
             while y < h_i {
-                let from_surface = (y - top_y).to_f32() + 0.4
-                let t = std.f32.min(1.0, from_surface / 14.0)
-                let d_val = (std.f32.sqrt(t) * 242.0).to_u8()
+                let d_val = pool_depth(y - top_y)
                 let idx = y.to_u64() * w_u + xu
                 if d_val > sim.depth[idx] {
                     sim.depth[idx] = d_val
@@ -653,8 +738,10 @@ priv fn relax_wake(mut sim: BloodSim, cx: f32, cy: f32, radius: f32, target_cap:
             let idx = row + x.to_u64()
             let cur = sim.depth[idx]
             if cur > target_cap {
-                let next = target_cap
-                if next != cur {
+                // Don't cut square dents into the curtain or pool.
+                let floor = resting_depth(sim, x.to_u64(), y)
+                let next = if floor > target_cap { floor } else { target_cap }
+                if next < cur {
                     sim.depth[idx] = next
                     changed = true
                 }
@@ -692,6 +779,7 @@ pub fn BloodSim.step(mut sim: BloodSim, raw_dt: f32) {
     sim.elapsed += dt
 
     advance_top_crest(mut sim, dt)
+    drain_trails(mut sim, dt)
 
     let hf = sim.height.to_f32()
     let wf = sim.width.to_f32()

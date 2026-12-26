@@ -34,7 +34,7 @@ priv fn load_settings() -> Settings needs { WinHost } {
 
 priv fn run_config(parent_hwnd: u64) -> u8 needs { WinHost } {
     let values = load_settings().to_values()
-    if WinHost.show_config(parent_hwnd, SETTING_MIN, SETTING_MAX, mut values) == 0 {
+    if WinHost.show_config(parent_hwnd, slider_mins(), slider_maxs(), mut values) == 0 {
         return 0
     }
     if WinHost.save_settings(values) != 0 { 0 } else { 1 }
