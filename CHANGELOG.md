@@ -6,18 +6,20 @@ Notable changes to Blood Screensaver. The format follows [Keep a Changelog](http
 
 ### Added
 
-- **Pool** setting (slider and `--pool N`, 40-100%, default 75%): how much of the screen blood may cover before old trails drain away. 100% never drains.
+- **Pool** setting (slider and `--pool N`, 10-100%, default 75%): how far up the screen the blood rises before it drains.
 - This changelog.
-
-### Fixed
-
-- Long runs no longer fill the screen with solid red. Old trails thin out and fade while new drips keep falling.
-- Blocky patches inside the bottom pool.
 
 ### Changed
 
-- The bottom pool has a wavy surface when full instead of a flat line.
-- Thin blood tints the background less, so edges and fading trails blend in smoothly.
+- The pool at the bottom now climbs the screen with a rippling surface, drains away and starts again. It was a shallow puddle that filled once and stayed.
+- Thin blood tints the background less, so stream edges blend in smoothly.
+- Painting is shared between CPU cores, and each changed area is painted once per frame.
+
+### Fixed
+
+- Long runs no longer end as a solid red screen. Draining the pool clears the streams it covered.
+- Choppy fullscreen animation with heavy settings.
+- Square dents and faint streaks in the top curtain.
 
 ## [0.2.0] - 2026-12-26
 

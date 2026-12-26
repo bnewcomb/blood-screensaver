@@ -40,7 +40,7 @@ priv fn run_config(parent_hwnd: u64) -> u8 needs { WinHost } {
     if WinHost.save_settings(values) != 0 { 0 } else { 1 }
 }
 
-priv fn run_windowed_host(cfg: LaunchConfig, seed: u64) -> u8 needs { WinHost } {
+priv fn run_windowed_host(cfg: LaunchConfig, seed: u64) -> u8 needs { WinHost, std.tasks.Tasks } {
     let host_mode = match cfg.mode {
         .Fullscreen => HOST_MODE_FULLSCREEN
         .Preview { .. } => HOST_MODE_PREVIEW
@@ -92,7 +92,8 @@ priv fn run_windowed_host(cfg: LaunchConfig, seed: u64) -> u8 needs { WinHost } 
         last_ms = now_ms
 
         let dt = delta_ms.to_f32() / 1000.0
-        sim.step(dt)
+        sim.advance(dt)
+        sim.shade_parallel()
         let _ = WinHost.present(sim.frame)
 
         // Pace to ~60 FPS (16 ms per frame) without busy-spinning CPU.
@@ -113,7 +114,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdi
     if cfg.mode is .DumpFrame {
         return run_dump_frame(cfg, seed)
     }
-    provide { WinHost } {
+    provide { WinHost, std.tasks.PoolTasks } {
         run_windowed_host(cfg, seed)
     }
 }

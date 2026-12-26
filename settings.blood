@@ -2,12 +2,11 @@ namespace blood_screensaver
 
 pub const SETTING_MIN: i32 = 50
 pub const SETTING_MAX: i32 = 200
-pub const POOL_MIN: i32 = 40
+pub const POOL_MIN: i32 = 10
 pub const POOL_MAX: i32 = 100
 
 /// User-tunable look of the simulation. Amount, speed and thickness are percentages of the
-/// stock look. Pool is the share of the screen blood may cover before old trails drain;
-/// at POOL_MAX they never do.
+/// stock look. Pool is how far up the screen the pool climbs before it drains.
 @derive(Copy, Eq)
 pub struct Settings {
     pub amount: i32 = 100
