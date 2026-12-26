@@ -9,12 +9,12 @@ A native Windows screensaver that drips glossy, physics-simulated crimson blood 
 - **Pure Blood fluid simulation & renderer** (`sim.blood`, `rng.blood`, `cli.blood`, `settings.blood`, `bmp.blood`):
   - Scalloped crimson fluid curtain oozing from the top bezel
   - Viscous meandering rivulets with stick-slip surging, swollen teardrop leading bulbs, and detaching gravity streaks
-  - Rising curved crimson pooling along the bottom edge
+  - Rippling crimson pool that climbs the screen, drains away and clears the glass, so it never stays solid red
   - Full-resolution incremental heightfield with 3D normal-mapped wet specular highlights, meniscus edge darkening, Beer-Lambert crimson transmission, and subtle liquid-lens refraction over your live desktop
 - **Native Windows `.scr` screensaver** (`csrc/win_host.c` via Blood `extern service WinHost`):
   - Captures your live virtual desktop across all monitors (DPI-aware) and drips blood directly over what is on screen
   - Supports standard Windows Screen Saver flags (`/s`, `/p <HWND>`, `/c`) and exits on mouse movement, mouse click, or any key press
-  - Standalone x64 Windows GUI-subsystem `BloodDrip.scr` (~250 KB, zero console window flash)
+  - Standalone x64 Windows GUI-subsystem `BloodDrip.scr` (~520 KB, zero console window flash)
 
 ## Download
 
@@ -57,7 +57,10 @@ Open them from **Settings...** in Windows Screen Saver Settings, or by right-cli
 | Amount of drips | `--amount N` | 50-200 (%) | 100 |
 | Speed | `--speed N` | 50-200 (%) | 100 |
 | Drip thickness | `--thickness N` | 50-200 (%) | 100 |
+| Pool (how far up the screen blood rises before draining) | `--pool N` | 10-100 (%) | 75 |
 | Background | `/dark` or `/live` | dark glass or live desktop | live |
+
+Blood collects at the bottom and climbs until it reaches the **Pool** level: at 75, three quarters of the way up. Then it drains out, clearing the streams it covered, and starts again. New streams wait until it is empty. Streams above the pool stay put. At stock settings the climb takes about a minute; more or thicker drips fill it faster.
 
 In the small preview pane, the live background is your wallpaper without open windows.
 
@@ -81,6 +84,8 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
 This runs `blood check`, `blood lint`, `blood test`, compiles `blood_screensaver.exe`, and produces the GUI-subsystem `BloodDrip.scr`.
+
+See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
 
 ## License
 

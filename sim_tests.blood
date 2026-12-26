@@ -108,10 +108,11 @@ test "settings survive the host value layout and reject corrupt values" {
     let s = Settings { amount: 60, speed: 70, thickness: 180, dark_backdrop: true }
     assert Settings.from_values(s.to_values()) == s
 
-    let bad = Settings.from_values([-5, 100_000, 0, 7])
+    let bad = Settings.from_values([-5, 100_000, 0, 500, 7])
     assert bad.amount == SETTING_MIN
     assert bad.speed == SETTING_MAX
     assert bad.thickness == SETTING_MIN
+    assert bad.pool == POOL_MAX
     assert bad.dark_backdrop
 }
 
@@ -138,4 +139,101 @@ test "amount, speed and thickness each change the simulation" {
     let few = BloodSim.new(480, 270, 42, true, Settings { amount: 50 })
     let many = BloodSim.new(480, 270, 42, true, Settings { amount: 200 })
     assert many.drips.len() == few.drips.len() * 4
+}
+
+test "pool parses, clamps and survives the host layout" {
+    let cfg = parse_launch_args(["/s", "--pool", "3"])
+    let s = Settings {}.with_overrides(cfg)
+    assert s.pool == POOL_MIN
+    assert Settings.from_values(s.to_values()) == s
+    assert Settings {}.pool == 75
+}
+
+test "passing drips never dent the curtain" {
+    let sim = BloodSim.new(320, 240, 42, true, Settings {})
+    for _ in 0..400 {
+        sim.step(0.05)
+        for x in 0..320 {
+            // The top row is far enough above the curtain's edge to be at full depth.
+            assert sim.crest_y[x] < 13.0 || sim.depth[x] >= 244
+        }
+    }
+}
+
+/// Share of rows y0..y1 with blood on them, in percent.
+priv fn covered_rows(sim: BloodSim, y0: u64, y1: u64) -> u64 {
+    let w = sim.width.to_u64()
+    let covered: u64 = 0
+    for i in (y0 * w)..(y1 * w) {
+        if sim.depth[i] > 0 { covered += 1 }
+    }
+    covered * 100 / ((y1 - y0) * w)
+}
+
+test "the pool climbs to its level, drains away and starts again" {
+    let sim = BloodSim.new(320, 240, 42, true, Settings { pool: 60 })
+    let peak: f32 = 0.0
+    let before: u64 = 0
+    let after: u64 = 100
+    let cycles: u64 = 0
+    for _ in 0..1900 {
+        let was = sim.pool_phase
+        sim.step(0.05)
+        if sim.pool_level > peak { peak = sim.pool_level }
+        if was == .Rising && sim.pool_phase == .Draining {
+            before = covered_rows(sim, 110, 230)
+            cycles += 1
+        }
+        if was == .Draining && sim.pool_phase == .Empty && cycles == 1 {
+            after = covered_rows(sim, 110, 230)
+        }
+    }
+    assert peak > 143.0 && peak < 145.0
+    assert before == 100
+    // A few streams were already on their way down; the rest of the glass is clear.
+    assert after < 75
+    assert sim.pool_phase == .Rising
+}
+
+test "streams above the pool never fade" {
+    let sim = BloodSim.new(160, 120, 42, true, Settings { pool: 50 })
+    let seen: Vec<bool> = []
+    for _ in 0..(160 * 50) {
+        seen.push(false)
+    }
+    // Rows 0..50 stay above a pool that peaks at row 60, ripples included.
+    for _ in 0..1800 {
+        sim.step(0.05)
+        for i in 0..seen.len() {
+            if sim.depth[i] > 0 { seen[i] = true }
+            assert !seen[i] || sim.depth[i] > 0
+        }
+    }
+}
+
+test "drips never show through the pool" {
+    let sim = BloodSim.new(320, 240, 42, true, Settings { amount: 200, thickness: 200 })
+    for _ in 0..600 {
+        sim.step(0.05)
+        for x in 0..320 {
+            for y in (sim.pool_top[x] + 40)..240 {
+                assert sim.depth[y.to_u64() * 320 + x] == 242
+            }
+        }
+    }
+    assert sim.pool_level > 50.0
+}
+
+test "parallel shading matches single-threaded shading" {
+    provide { std.tasks.PoolTasks } {
+        // Sizes that don't divide evenly into tiles.
+        let a = BloodSim.new(333, 215, 42, true, Settings {})
+        let b = BloodSim.new(333, 215, 42, true, Settings {})
+        for _ in 0..200 {
+            a.step(0.05)
+            b.advance(0.05)
+            b.shade_parallel()
+        }
+        assert a.frame == b.frame
+    }
 }

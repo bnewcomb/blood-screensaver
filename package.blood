@@ -1,6 +1,6 @@
 Package {
     name: "blood_screensaver"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "blood_screensaver.main"
     windows: Windows {
         product: "Blood Drip"

@@ -23,6 +23,6 @@ pub extern service WinHost {
     fn sleep_ms(ms: u32) = "bs_host_sleep_ms";
     fn load_settings(mut values: [i32]) = "bs_host_load_settings";
     fn save_settings(values: [i32]) -> i32 = "bs_host_save_settings";
-    fn show_config(parent_hwnd: u64, min: i32, max: i32, mut values: [i32]) -> i32 = "bs_host_show_config";
+    fn show_config(parent_hwnd: u64, mins: [i32], maxs: [i32], mut values: [i32]) -> i32 = "bs_host_show_config";
     fn shutdown() = "bs_host_shutdown";
 }

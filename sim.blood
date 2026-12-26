@@ -1,5 +1,21 @@
 namespace blood_screensaver
 
+// Repaint granularity in pixels.
+priv const TILE: i32 = 16
+// Seconds for the pool to climb to its level at stock settings, and to drain from it.
+priv const POOL_RISE_TIME: f32 = 60.0
+priv const POOL_DRAIN_TIME: f32 = 8.0
+// Length of the tapered ends left on streams the pool cut off.
+priv const STREAM_TIP: f32 = 48.0
+
+@derive(Copy, Eq)
+pub enum PoolPhase {
+    /// Empty until a stream lands.
+    Empty
+    Rising
+    Draining
+}
+
 @derive(Copy)
 pub struct Drip {
     pub base_x: f32
@@ -39,11 +55,20 @@ pub struct BloodSim {
     pub use_dark_bg: bool
     pub speed_scale: f32
     pub size_scale: f32
+    pub dirty: Vec<bool>
+    pub pool_phase: PoolPhase
+    /// Mean pool height in pixels, and the height at which it drains.
+    pub pool_level: f32
+    pub pool_target: f32
+    pub pool_rise: f32
     pub rng: Rng
     pub drips: Vec<Drip>
     pub drops: Vec<Drop>
     pub crest_y: Vec<f32>
-    pub pool_h: Vec<f32>
+    /// First row covered by the pool in each column; `height` when dry.
+    pub pool_top: Vec<i32>
+    /// `pool_top` when the current drain began.
+    pub pool_peak: Vec<i32>
     pub depth: Vec<u8>
     pub desktop_bg: Vec<u32>
     pub dark_bg: Vec<u32>
@@ -161,12 +186,22 @@ pub fn BloodSim.new(width: u32, height: u32, seed: u64, use_dark_bg: bool, setti
         depth.push(0)
     }
 
+    let tile: u64 = TILE.to_u64()
+    let tiles = ((w.to_u64() + tile - 1) / tile) * ((h.to_u64() + tile - 1) / tile)
+    let dirty = Vec.with_capacity<bool>(tiles)
+    for _ in 0..tiles {
+        dirty.push(false)
+    }
+
     let crest_y = Vec.with_capacity<f32>(w.to_u64())
-    let pool_h = Vec.with_capacity<f32>(w.to_u64())
+    let pool_top = Vec.with_capacity<i32>(w.to_u64())
     for _ in 0..w.to_u64() {
         crest_y.push(0.0)
-        pool_h.push(0.0)
+        pool_top.push(h.to_i32())
     }
+    let pool_peak = pool_top.clone()
+    let pool_target = h.to_f32() * settings.pool.to_f32() / 100.0
+    let flow = (settings.amount + settings.thickness).to_f32() / 200.0
 
     let raw_count = (w / 15).to_u64()
     let stock_count: u64 = if raw_count < 24 {
@@ -206,11 +241,17 @@ pub fn BloodSim.new(width: u32, height: u32, seed: u64, use_dark_bg: bool, setti
         use_dark_bg: use_dark_bg
         speed_scale: settings.speed.to_f32() / 100.0
         size_scale: size_scale
+        dirty: dirty
+        pool_phase: .Empty
+        pool_level: 0.0
+        pool_target: pool_target
+        pool_rise: pool_target * flow / POOL_RISE_TIME
         rng: rng
         drips: drips
         drops: drops
         crest_y: crest_y
-        pool_h: pool_h
+        pool_top: pool_top
+        pool_peak: pool_peak
         depth: depth
         desktop_bg: desktop_bg
         dark_bg: dark_bg
@@ -228,9 +269,11 @@ pub fn BloodSim.reset(mut sim: BloodSim) {
     for cy in mut sim.crest_y {
         cy = 0.0
     }
-    for ph in mut sim.pool_h {
-        ph = 0.0
+    for top in mut sim.pool_top {
+        top = sim.height.to_i32()
     }
+    sim.pool_phase = .Empty
+    sim.pool_level = 0.0
     sim.elapsed = 0.0
     sim.crest_base = 0.0
     sim.wave_count += 1
@@ -266,7 +309,8 @@ pub fn BloodSim.trigger_surge(mut sim: BloodSim) {
 /// re-shading the entire frame immediately.
 pub fn BloodSim.toggle_backdrop(mut sim: BloodSim) {
     sim.use_dark_bg = !sim.use_dark_bg
-    sim.reshade_region(0, 0, (sim.width - 1).to_i32(), (sim.height - 1).to_i32())
+    mark_dirty(mut sim, 0, 0, (sim.width - 1).to_i32(), (sim.height - 1).to_i32())
+    sim.shade()
 }
 
 /// Copies the active background into the output frame (used right after loading desktop capture).
@@ -337,9 +381,10 @@ priv fn shade_blood_pixel(bg_px: u32, d: i32, gx: i32, gy: i32) -> u32 {
     let lit_b = clamp_i32(rim_b - (edge_dark / 3), 0, 56)
 
     // Beer-Lambert tinted transmission of the underlying monitor pixel.
-    let trans_r = (bg_r * 205) / 255
-    let trans_g = (bg_g * 52) / 255
-    let trans_b = (bg_b * 58) / 255
+    // Tint strength follows alpha so a thinning film fades out instead of popping.
+    let trans_r = (bg_r * (255 - (50 * alpha) / 255)) / 255
+    let trans_g = (bg_g * (255 - (203 * alpha) / 255)) / 255
+    let trans_b = (bg_b * (255 - (197 * alpha) / 255)) / 255
 
     let inv_b = 255 - blend
     let out_r = (trans_r * inv_b + lit_r * blend) / 255
@@ -364,39 +409,54 @@ priv fn shade_blood_pixel(bg_px: u32, d: i32, gx: i32, gy: i32) -> u32 {
     pack_bgra(final_r, final_g, final_b)
 }
 
-/// Re-shades only the dirty rectangle [x0..=x1, y0..=y1] with 2px normal-map halo.
-pub fn BloodSim.reshade_region(mut sim: BloodSim, rx0: i32, ry0: i32, rx1: i32, ry1: i32) {
+/// Marks [x0..=x1, y0..=y1] plus its 2px normal-map halo for repainting.
+priv fn mark_dirty(mut sim: BloodSim, x0: i32, y0: i32, x1: i32, y1: i32) {
     let w_i = sim.width.to_i32()
     let h_i = sim.height.to_i32()
-    let x0 = clamp_i32(rx0 - 2, 0, w_i - 1)
-    let y0 = clamp_i32(ry0 - 2, 0, h_i - 1)
-    let x1 = clamp_i32(rx1 + 2, 0, w_i - 1)
-    let y1 = clamp_i32(ry1 + 2, 0, h_i - 1)
-    if x0 > x1 || y0 > y1 {
-        return
+    let tx0 = clamp_i32(x0 - 2, 0, w_i - 1) / TILE
+    let tx1 = clamp_i32(x1 + 2, 0, w_i - 1) / TILE
+    let ty0 = clamp_i32(y0 - 2, 0, h_i - 1) / TILE
+    let ty1 = clamp_i32(y1 + 2, 0, h_i - 1) / TILE
+    let cols = tile_cols(sim)
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            sim.dirty[ty.to_u64() * cols + tx.to_u64()] = true
+        }
     }
+}
 
+priv fn tile_cols(sim: BloodSim) -> u64 {
+    (sim.width.to_u64() + TILE.to_u64() - 1) / TILE.to_u64()
+}
+
+/// Shades the dirty tiles of tile row `band`. `out` is that row's slice of the frame.
+priv fn shade_band(sim: BloodSim, band: u64, mut out: [u32]) {
+    let w_i = sim.width.to_i32()
+    let h_i = sim.height.to_i32()
     let w_u = sim.width.to_u64()
     let dark = sim.use_dark_bg
-    let y = y0
-    while y <= y1 {
-        let ym1 = if y > 0 { y - 1 } else { 0 }
-        let yp1 = if y + 1 < h_i { y + 1 } else { h_i - 1 }
-        let row = y.to_u64() * w_u
-        let row_up = ym1.to_u64() * w_u
-        let row_dn = yp1.to_u64() * w_u
-
-        let x = x0
-        while x <= x1 {
-            let xu = x.to_u64()
-            let idx = row + xu
-            let d = sim.depth[idx].to_i32()
-            if d == 0 {
-                sim.frame[idx] = if dark { sim.dark_bg[idx] } else { sim.desktop_bg[idx] }
-            } else {
+    let cols = tile_cols(sim)
+    let band_start = band * TILE.to_u64() * w_u
+    let y0 = band.to_i32() * TILE
+    let y1 = std.num.min(y0 + TILE, h_i)
+    for col in 0..cols {
+        if !sim.dirty[band * cols + col] { continue }
+        let x0 = col.to_i32() * TILE
+        let x1 = std.num.min(x0 + TILE, w_i)
+        for y in y0..y1 {
+            let row = y.to_u64() * w_u
+            let row_up = (if y > 0 { y - 1 } else { 0 }).to_u64() * w_u
+            let row_dn = (if y + 1 < h_i { y + 1 } else { h_i - 1 }).to_u64() * w_u
+            for x in x0..x1 {
+                let xu = x.to_u64()
+                let idx = row + xu
+                let d = sim.depth[idx].to_i32()
+                if d == 0 {
+                    out[idx - band_start] = if dark { sim.dark_bg[idx] } else { sim.desktop_bg[idx] }
+                    continue
+                }
                 let xm1 = (if x > 0 { x - 1 } else { 0 }).to_u64()
                 let xp1 = (if x + 1 < w_i { x + 1 } else { w_i - 1 }).to_u64()
-
                 let gx = sim.depth[row + xm1].to_i32() - sim.depth[row + xp1].to_i32()
                 let gy = sim.depth[row_up + xu].to_i32() - sim.depth[row_dn + xu].to_i32()
 
@@ -405,15 +465,44 @@ pub fn BloodSim.reshade_region(mut sim: BloodSim, rx0: i32, ry0: i32, rx1: i32, 
                 let sy = clamp_i32(y + (gy / 28), 0, h_i - 1).to_u64()
                 let sidx = sy * w_u + sx
                 let bg_px = if dark { sim.dark_bg[sidx] } else { sim.desktop_bg[sidx] }
-                sim.frame[idx] = shade_blood_pixel(bg_px, d, gx, gy)
+                out[idx - band_start] = shade_blood_pixel(bg_px, d, gx, gy)
             }
-            x += 1
         }
-        y += 1
     }
 }
 
-/// Stamps a smooth rounded fluid dome into `depth` and re-shades its bounding box.
+priv fn clear_dirty(mut sim: BloodSim) {
+    for flag in mut sim.dirty {
+        flag = false
+    }
+}
+
+/// Repaints everything marked dirty, on the calling thread.
+pub fn BloodSim.shade(mut sim: BloodSim) {
+    let frame = std.mem.replace(mut sim.frame, [])
+    let band_len = TILE.to_u64() * sim.width.to_u64()
+    let start: u64 = 0
+    let band: u64 = 0
+    while start < frame.len() {
+        let end = std.num.min(start + band_len, frame.len())
+        shade_band(sim, band, mut frame.slice_mut(start, end))
+        start = end
+        band += 1
+    }
+    sim.frame = move frame
+    clear_dirty(mut sim)
+}
+
+/// Same result as `shade`, with the tile rows shared between worker threads.
+pub fn BloodSim.shade_parallel(mut sim: BloodSim) needs { std.tasks.Tasks } {
+    let frame = std.mem.replace(mut sim.frame, [])
+    let band_len = TILE.to_u64() * sim.width.to_u64()
+    std.tasks.par_for_chunks_mut(mut frame, band_len) { band, mut out => shade_band(sim, band, mut out) }
+    sim.frame = move frame
+    clear_dirty(mut sim)
+}
+
+/// Stamps a smooth rounded fluid dome into `depth` and marks its bounding box dirty.
 priv fn stamp_dome(mut sim: BloodSim, cx: f32, cy: f32, radius: f32, peak_depth: u8, relax_old: bool) {
     if radius <= 0.4 {
         return
@@ -445,7 +534,7 @@ priv fn stamp_dome(mut sim: BloodSim, cx: f32, cy: f32, radius: f32, peak_depth:
         while x <= x1 {
             let dx = x.to_f32() - cx
             let d2 = dx * dx + dy2
-            if d2 < r2 {
+            if d2 < r2 && y < sim.pool_top[x.to_u64()] {
                 // Spherical fluid dome profile sqrt(1 - (r/R)^2) for curved specular normals.
                 let t = 1.0 - (d2 / r2)
                 let profile = std.f32.sqrt(t)
@@ -459,7 +548,7 @@ priv fn stamp_dome(mut sim: BloodSim, cx: f32, cy: f32, radius: f32, peak_depth:
                     // Gently flatten trailing bulb peak behind a moving droplet head
                     // so the plump highlight visibly travels downward with the tip!
                     let blended = ((cur.to_u32() * 3 + target.to_u32()) / 4).to_u8()
-                    if blended != cur {
+                    if blended < cur && blended >= curtain_depth(sim, x.to_u64(), y) {
                         sim.depth[idx] = blended
                         changed = true
                     }
@@ -471,7 +560,7 @@ priv fn stamp_dome(mut sim: BloodSim, cx: f32, cy: f32, radius: f32, peak_depth:
     }
 
     if changed {
-        sim.reshade_region(x0, y0, x1, y1)
+        mark_dirty(mut sim, x0, y0, x1, y1)
     }
 }
 
@@ -512,7 +601,7 @@ priv fn stamp_teardrop(mut sim: BloodSim, cx: f32, cy: f32, rx: f32, ry: f32, pe
             while x <= x1 {
                 let nx = (x.to_f32() - cx) / local_rx
                 let r2 = nx * nx + ny_scaled * ny_scaled
-                if r2 < 1.0 {
+                if r2 < 1.0 && y < sim.pool_top[x.to_u64()] {
                     let profile = std.f32.sqrt(1.0 - r2)
                     let target = (peak_f * profile).to_u8()
                     let idx = row + x.to_u64()
@@ -528,7 +617,7 @@ priv fn stamp_teardrop(mut sim: BloodSim, cx: f32, cy: f32, rx: f32, ry: f32, pe
     }
 
     if changed {
-        sim.reshade_region(x0, y0, x1, y1)
+        mark_dirty(mut sim, x0, y0, x1, y1)
     }
 }
 
@@ -554,14 +643,13 @@ priv fn advance_top_crest(mut sim: BloodSim, dt: f32) {
         let old_y = sim.crest_y[x]
         if target_y > old_y + 0.25 {
             sim.crest_y[x] = target_y
-            let y_start = clamp_i32(old_y.to_i32() - 4, 0, h_i - 1)
+            let y_start = clamp_i32(old_y.to_i32() - 13, 0, h_i - 1)
             let y_end = clamp_i32(std.f32.ceil(target_y).to_i32() + 1, 0, h_i - 1)
             let y = y_start
             while y <= y_end {
                 let edge_dist = target_y - y.to_f32()
                 if edge_dist > 0.0 {
-                    let t = std.f32.min(1.0, edge_dist / 12.0)
-                    let d_val = (std.f32.sqrt(t) * 244.0).to_u8()
+                    let d_val = crest_depth(edge_dist)
                     let idx = y.to_u64() * w_u + x
                     if d_val > sim.depth[idx] {
                         sim.depth[idx] = d_val
@@ -577,55 +665,89 @@ priv fn advance_top_crest(mut sim: BloodSim, dt: f32) {
     }
 
     if any_changed {
-        sim.reshade_region(0, 0, (sim.width - 1).to_i32(), max_dirty_y)
+        mark_dirty(mut sim, 0, 0, (sim.width - 1).to_i32(), max_dirty_y)
     }
 }
 
-/// Accumulates a wide, smoothly curved crimson pool along the bottom bezel where drips land.
-priv fn add_bottom_pool(mut sim: BloodSim, cx: f32, amount: f32, spread: f32) {
-    let w_i = sim.width.to_i32()
+/// Curtain depth at `edge_dist` pixels above its lower edge.
+priv fn crest_depth(edge_dist: f32) -> u8 {
+    (std.f32.sqrt(std.f32.min(1.0, edge_dist / 12.0)) * 244.0).to_u8()
+}
+
+/// Depth the curtain holds at a pixel; passing drips never cut below it.
+priv fn curtain_depth(sim: BloodSim, x: u64, y: i32) -> u8 {
+    let edge_dist = sim.crest_y[x] - y.to_f32()
+    if edge_dist > 0.0 { crest_depth(edge_dist) } else { 0 }
+}
+
+/// Height of the pool surface at `x`: the level plus slow ripples, flat when nearly empty.
+priv fn pool_surface(sim: BloodSim, x: u64) -> f32 {
+    if sim.pool_level <= 0.0 { return 0.0 }
+    let xf = x.to_f32()
+    let ripple = std.f32.min(7.0, sim.pool_level * 0.3)
+    sim.pool_level
+        + ripple * 0.6 * std.f32.sin(xf * 0.013 + sim.elapsed * 0.7)
+        + ripple * 0.4 * std.f32.sin(xf * 0.031 - sim.elapsed * 1.1)
+}
+
+/// What the pool leaves behind at row `y` as it drops: clear glass, below a short tapered
+/// tip on any stream it had swallowed.
+priv fn uncovered_depth(sim: BloodSim, x: u64, y: i32) -> u8 {
+    let curtain = curtain_depth(sim, x, y)
+    let peak = sim.pool_peak[x]
+    let left = 1.0 - (y - peak).to_f32() / STREAM_TIP
+    if peak < 1 || left <= 0.0 { return curtain }
+    let stream = sim.depth[(peak - 1).to_u64() * sim.width.to_u64() + x].to_f32()
+    let tip = (stream * std.f32.sqrt(std.f32.min(1.0, left))).to_u8()
+    if tip > curtain { tip } else { curtain }
+}
+
+/// Raises the pool until it reaches its target, then drains it to nothing, clearing the
+/// streams it had covered. It starts again when the next stream lands.
+priv fn advance_pool(mut sim: BloodSim, dt: f32) {
     let h_i = sim.height.to_i32()
     let w_u = sim.width.to_u64()
-    let max_pool = std.f32.min(54.0, sim.height.to_f32() * 0.08)
-    let wide = std.f32.max(48.0, spread)
-    let x0 = clamp_i32((cx - wide).to_i32(), 0, w_i - 1)
-    let x1 = clamp_i32((cx + wide).to_i32(), 0, w_i - 1)
-    let min_dirty_y = h_i - 1
-    let any_changed = false
-
-    let x = x0
-    while x <= x1 {
-        let dx = (x.to_f32() - cx) / wide
-        // Smooth cosine lobe (0.5 + 0.5*cos(pi*dx)) for a soft organic puddle contour.
-        let lobe = 0.5 + 0.5 * std.f32.cos(dx * std.f32.PI)
-        let xu = x.to_u64()
-        let old_h = sim.pool_h[xu]
-        let new_h = std.f32.min(max_pool, old_h + amount * lobe * lobe)
-        if new_h > old_h + 0.12 {
-            sim.pool_h[xu] = new_h
-            let top_y = clamp_i32(h_i - 1 - std.f32.ceil(new_h).to_i32(), 0, h_i - 1)
-            let y = top_y
-            while y < h_i {
-                let from_surface = (y - top_y).to_f32() + 0.4
-                let t = std.f32.min(1.0, from_surface / 14.0)
-                let d_val = (std.f32.sqrt(t) * 242.0).to_u8()
-                let idx = y.to_u64() * w_u + xu
-                if d_val > sim.depth[idx] {
-                    sim.depth[idx] = d_val
-                    any_changed = true
-                    if y < min_dirty_y {
-                        min_dirty_y = y
-                    }
-                }
-                y += 1
+    if sim.pool_phase == .Empty { return }
+    if sim.pool_phase == .Rising {
+        sim.pool_level = std.f32.min(sim.pool_target, sim.pool_level + sim.pool_rise * dt)
+        if sim.pool_level >= sim.pool_target {
+            sim.pool_phase = .Draining
+            for x in 0..w_u {
+                sim.pool_peak[x] = sim.pool_top[x]
             }
         }
-        x += 1
+    } else {
+        sim.pool_level -= sim.pool_target * dt / POOL_DRAIN_TIME
+        if sim.pool_level <= 0.0 {
+            sim.pool_level = 0.0
+            sim.pool_phase = .Empty
+        }
     }
 
-    if any_changed {
-        sim.reshade_region(x0, min_dirty_y, x1, h_i - 1)
+    let rising = sim.pool_phase == .Rising
+    let min_y = h_i
+    let max_y = 0
+    for x in 0..w_u {
+        let surface = h_i.to_f32() - pool_surface(sim, x)
+        let old_top = sim.pool_top[x]
+        let new_top = clamp_i32(surface.to_i32(), 0, h_i)
+        // Rows the pool just left. Ripples while rising only bare a pixel or two, so the
+        // stream above simply carries on down.
+        for y in old_top..new_top {
+            let idx = y.to_u64() * w_u + x
+            sim.depth[idx] = if rising && y > 0 { sim.depth[idx - w_u] } else { uncovered_depth(sim, x, y) }
+        }
+        // The rounded surface; everything deeper is already at full depth.
+        let end = std.num.min(h_i, std.num.max(old_top, new_top) + 16)
+        for y in new_top..end {
+            let below = std.f32.clamp((y.to_f32() + 1.0 - surface) / 14.0, 0.0, 1.0)
+            sim.depth[y.to_u64() * w_u + x] = (std.f32.sqrt(below) * 242.0).to_u8()
+        }
+        sim.pool_top[x] = new_top
+        min_y = std.num.min(min_y, std.num.min(old_top, new_top))
+        max_y = std.num.max(max_y, end)
     }
+    mark_dirty(mut sim, 0, min_y, sim.width.to_i32() - 1, max_y)
 }
 
 /// Gently flattens excess bulb peak in the wake behind a moving droplet head
@@ -652,9 +774,11 @@ priv fn relax_wake(mut sim: BloodSim, cx: f32, cy: f32, radius: f32, target_cap:
         while x <= x1 {
             let idx = row + x.to_u64()
             let cur = sim.depth[idx]
-            if cur > target_cap {
-                let next = target_cap
-                if next != cur {
+            if cur > target_cap && y < sim.pool_top[x.to_u64()] {
+                // Don't cut square dents into the curtain.
+                let floor = curtain_depth(sim, x.to_u64(), y)
+                let next = if floor > target_cap { floor } else { target_cap }
+                if next < cur {
                     sim.depth[idx] = next
                     changed = true
                 }
@@ -664,7 +788,7 @@ priv fn relax_wake(mut sim: BloodSim, cx: f32, cy: f32, radius: f32, target_cap:
         y += 1
     }
     if changed {
-        sim.reshade_region(x0, y0, x1, y1)
+        mark_dirty(mut sim, x0, y0, x1, y1)
     }
 }
 
@@ -685,13 +809,20 @@ priv fn spawn_drop(mut sim: BloodSim, x: f32, y: f32, radius: f32) {
     }
 }
 
-/// Advances the blood simulation by `dt` seconds (clamped for stability)
-/// and updates only the modified regions of `sim.frame`.
+/// Advances the simulation by `dt` seconds and repaints the changed parts of `sim.frame`.
 pub fn BloodSim.step(mut sim: BloodSim, raw_dt: f32) {
+    sim.advance(raw_dt)
+    sim.shade()
+}
+
+/// Advances the blood simulation by `dt` seconds (clamped for stability) and marks what
+/// changed. Call `shade` or `shade_parallel` afterwards to update `sim.frame`.
+pub fn BloodSim.advance(mut sim: BloodSim, raw_dt: f32) {
     let dt = std.f32.clamp(raw_dt, 0.001, 0.05) * sim.speed_scale
     sim.elapsed += dt
 
     advance_top_crest(mut sim, dt)
+    advance_pool(mut sim, dt)
 
     let hf = sim.height.to_f32()
     let wf = sim.width.to_f32()
@@ -701,7 +832,8 @@ pub fn BloodSim.step(mut sim: BloodSim, raw_dt: f32) {
     for i in 0..count {
         let d = sim.drips[i]
         if d.delay > 0.0 {
-            d.delay -= dt
+            // No new streams while the pool drains, so the glass visibly clears.
+            if sim.pool_phase != .Draining { d.delay -= dt }
             sim.drips[i] = d
             continue
         }
@@ -757,9 +889,13 @@ pub fn BloodSim.step(mut sim: BloodSim, raw_dt: f32) {
             let bulb_ry = d.radius * d.bulb_scale * 1.24
             stamp_teardrop(mut sim, cur_x, d.head_y, bulb_rx, bulb_ry, 252)
 
-            // Feed the bottom crimson pool as rivulets reach the lower bezel.
-            if d.head_y >= hf - 6.0 && prev_y < hf - 6.0 {
-                add_bottom_pool(mut sim, cur_x, d.radius * 1.15, d.radius * 14.0)
+            // Streams end at the pool; the first to land starts it rising.
+            let surface = sim.pool_top[cur_x.to_u64()].to_f32()
+            if d.head_y >= surface - 6.0 && sim.pool_phase == .Empty {
+                sim.pool_phase = .Rising
+            }
+            if surface < hf && d.head_y > surface + bulb_ry * 1.45 {
+                d = make_drip(mut sim.rng, sim.width, sim.height, i, count, false, sim.wave_count, sim.size_scale)
             }
         } else {
             // Rivulet reached its limit: swell briefly, maybe detach a falling bead, then recycle.
@@ -805,10 +941,7 @@ pub fn BloodSim.step(mut sim: BloodSim, raw_dt: f32) {
             stamp_teardrop(mut sim, dr.x, dr.y, dr.radius * 0.85, dr.radius * 1.15, 224)
         }
 
-        if dr.y >= hf - 4.0 && dr.prev_y < hf - 4.0 {
-            add_bottom_pool(mut sim, dr.x, dr.radius * 0.9, dr.radius * 11.0)
-        }
-        if dr.y > hf + dr.radius * 3.0 {
+        if dr.y > sim.pool_top[dr.x.to_u64()].to_f32() + dr.radius * 3.0 {
             dr.active = false
         }
         sim.drops[i] = dr
