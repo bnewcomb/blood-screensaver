@@ -55,6 +55,10 @@ try {
     & "$msvcRoot\bin\Hostx64\x64\editbin.exe" /NOLOGO /SUBSYSTEM:WINDOWS BloodDrip.scr
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+    # Themed controls for the settings dialog
+    & "$sdkRoot\bin\$sdkVer\x64\mt.exe" -nologo -manifest csrc\BloodDrip.manifest "-outputresource:BloodDrip.scr;#1"
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
     Write-Host "Build complete: blood_screensaver.exe and BloodDrip.scr"
 } finally {
     Pop-Location

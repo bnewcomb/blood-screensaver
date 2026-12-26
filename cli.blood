@@ -10,8 +10,11 @@ pub enum RunMode {
 }
 
 pub struct LaunchConfig {
-    pub mode: RunMode = .Fullscreen
-    pub dark_backdrop: bool = false
+    pub mode: RunMode = .Config { parent_hwnd: 0 }
+    pub dark_backdrop: Option<bool> = .None
+    pub amount: Option<i32> = .None
+    pub speed: Option<i32> = .None
+    pub thickness: Option<i32> = .None
     pub dump_path: str = "blood_preview.bmp"
     pub dump_width: u32 = 1280
     pub dump_height: u32 = 720
@@ -48,9 +51,18 @@ priv fn parse_hwnd(s: str) -> u64 {
     std.num.parse_u64(t) ?? 0
 }
 
+/// Parses a percentage, clamped to the supported range; `.None` when it isn't a number.
+priv fn parse_percent(s: str) -> Option<i32> {
+    let n = std.num.parse_u64(s.trim()) ?? 0
+    if n == 0 { return .None }
+    let capped: u64 = if n > 1000 { 1000 } else { n }
+    .Some(clamp_i32(capped.to_i32(), SETTING_MIN, SETTING_MAX))
+}
+
 /// Parses standard Windows screensaver flags (/s, /p <hwnd>, /c, /c:<hwnd>)
-/// as well as interactive windowed mode (/w, --window), dark backdrop (--dark),
-/// and headless BMP preview dumping (--dump-frame <path>).
+/// as well as interactive windowed mode (/w, --window), look overrides (--dark, --live,
+/// --amount, --speed, --thickness), and headless BMP preview dumping (--dump-frame <path>).
+/// No mode flag means Config: Explorer's "Configure" verb runs a .scr with no arguments.
 pub fn parse_launch_args(args: Vec<str>) -> LaunchConfig {
     let cfg = LaunchConfig {}
     let n = args.len()
@@ -62,7 +74,18 @@ pub fn parse_launch_args(args: Vec<str>) -> LaunchConfig {
         } else if eq_icase(a, "/w") || eq_icase(a, "-w") || eq_icase(a, "--window") || eq_icase(a, "--windowed") {
             cfg.mode = .Windowed
         } else if eq_icase(a, "/dark") || eq_icase(a, "--dark") {
-            cfg.dark_backdrop = true
+            cfg.dark_backdrop = .Some(true)
+        } else if eq_icase(a, "/live") || eq_icase(a, "--live") {
+            cfg.dark_backdrop = .Some(false)
+        } else if eq_icase(a, "--amount") && i + 1 < n {
+            i += 1
+            cfg.amount = parse_percent(args[i])
+        } else if eq_icase(a, "--speed") && i + 1 < n {
+            i += 1
+            cfg.speed = parse_percent(args[i])
+        } else if eq_icase(a, "--thickness") && i + 1 < n {
+            i += 1
+            cfg.thickness = parse_percent(args[i])
         } else if eq_icase(a, "/p") || eq_icase(a, "-p") || eq_icase(a, "/l") || eq_icase(a, "-l") {
             let hwnd: u64 = if i + 1 < n {
                 i += 1

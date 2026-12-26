@@ -37,6 +37,8 @@ pub struct BloodSim {
     pub crest_base: f32
     pub wave_count: u32
     pub use_dark_bg: bool
+    pub speed_scale: f32
+    pub size_scale: f32
     pub rng: Rng
     pub drips: Vec<Drip>
     pub drops: Vec<Drop>
@@ -87,7 +89,7 @@ pub fn build_dark_backdrop(width: u32, height: u32) -> Vec<u32> {
     bg
 }
 
-priv fn make_drip(mut rng: Rng, width: u32, height: u32, slot: u64, total_slots: u64, initial: bool, wave: u32) -> Drip {
+priv fn make_drip(mut rng: Rng, width: u32, height: u32, slot: u64, total_slots: u64, initial: bool, wave: u32, size_scale: f32) -> Drip {
     let wf = width.to_f32()
     let hf = height.to_f32()
     let span = wf / total_slots.to_f32()
@@ -95,7 +97,7 @@ priv fn make_drip(mut rng: Rng, width: u32, height: u32, slot: u64, total_slots:
     let bx = std.f32.clamp((slot.to_f32() + 0.5) * span + jitter, 6.0, std.f32.max(7.0, wf - 6.0))
 
     let heavy = rng.next_f32()
-    let radius = if heavy > 0.78 {
+    let stock_radius = if heavy > 0.78 {
         rng.range_f32(7.5, 13.5)
     } else if heavy > 0.32 {
         rng.range_f32(4.0, 7.6)
@@ -103,9 +105,11 @@ priv fn make_drip(mut rng: Rng, width: u32, height: u32, slot: u64, total_slots:
         rng.range_f32(2.1, 4.1)
     }
 
+    let radius = stock_radius * size_scale
+
     // Heavier rivulets run slightly faster and swell thicker at their tip.
     let speed_scale = hf / 900.0
-    let base_speed = (22.0 + radius * 7.2 + rng.range_f32(0.0, 48.0)) * std.f32.max(0.55, speed_scale)
+    let base_speed = (22.0 + stock_radius * 7.2 + rng.range_f32(0.0, 48.0)) * std.f32.max(0.55, speed_scale)
     let reaches_bottom = rng.next_f32() > 0.28
     let max_y = if reaches_bottom {
         hf + radius * 4.5 + 24.0
@@ -142,7 +146,7 @@ priv fn make_drip(mut rng: Rng, width: u32, height: u32, slot: u64, total_slots:
     }
 }
 
-pub fn BloodSim.new(width: u32, height: u32, seed: u64, use_dark_bg: bool) -> BloodSim {
+pub fn BloodSim.new(width: u32, height: u32, seed: u64, use_dark_bg: bool, settings: Settings) -> BloodSim {
     let w = if width > 0 { width } else { 320 }
     let h = if height > 0 { height } else { 240 }
     let total = w.to_u64() * h.to_u64()
@@ -165,17 +169,19 @@ pub fn BloodSim.new(width: u32, height: u32, seed: u64, use_dark_bg: bool) -> Bl
     }
 
     let raw_count = (w / 15).to_u64()
-    let drip_count: u64 = if raw_count < 24 {
+    let stock_count: u64 = if raw_count < 24 {
         24
     } else if raw_count > 160 {
         160
     } else {
         raw_count
     }
+    let drip_count = stock_count * settings.amount.to_u64() / 100
+    let size_scale = settings.thickness.to_f32() / 100.0
 
     let drips = Vec.with_capacity<Drip>(drip_count)
     for i in 0..drip_count {
-        drips.push(make_drip(mut rng, w, h, i, drip_count, true, 0))
+        drips.push(make_drip(mut rng, w, h, i, drip_count, true, 0, size_scale))
     }
 
     let drops = Vec.with_capacity<Drop>(32)
@@ -198,6 +204,8 @@ pub fn BloodSim.new(width: u32, height: u32, seed: u64, use_dark_bg: bool) -> Bl
         crest_base: 0.0
         wave_count: 1
         use_dark_bg: use_dark_bg
+        speed_scale: settings.speed.to_f32() / 100.0
+        size_scale: size_scale
         rng: rng
         drips: drips
         drops: drops
@@ -229,7 +237,7 @@ pub fn BloodSim.reset(mut sim: BloodSim) {
 
     let count = sim.drips.len()
     for i in 0..count {
-        sim.drips[i] = make_drip(mut sim.rng, sim.width, sim.height, i, count, true, sim.wave_count)
+        sim.drips[i] = make_drip(mut sim.rng, sim.width, sim.height, i, count, true, sim.wave_count, sim.size_scale)
     }
     for dr in mut sim.drops {
         dr.active = false
@@ -243,10 +251,10 @@ pub fn BloodSim.trigger_surge(mut sim: BloodSim) {
     let n = count / 3
     for k in 0..n {
         let idx = (sim.rng.next_u64() % count)
-        let d = make_drip(mut sim.rng, sim.width, sim.height, idx, count, false, sim.wave_count)
+        let d = make_drip(mut sim.rng, sim.width, sim.height, idx, count, false, sim.wave_count, sim.size_scale)
         let boosted = Drip {
             delay: sim.rng.range_f32(0.0, 0.25)
-            radius: std.f32.min(15.0, d.radius * 1.2)
+            radius: std.f32.min(15.0 * sim.size_scale, d.radius * 1.2)
             base_speed: d.base_speed * 1.25
             ..d
         }
@@ -669,7 +677,7 @@ priv fn spawn_drop(mut sim: BloodSim, x: f32, y: f32, radius: f32) {
                 y: y
                 prev_y: y
                 vy: sim.rng.range_f32(35.0, 95.0)
-                radius: std.f32.clamp(radius * 0.62, 2.0, 6.2)
+                radius: std.f32.clamp(radius * 0.62, 2.0, 6.2 * sim.size_scale)
                 trail_strength: sim.rng.range_f32(85.0, 145.0).to_u8()
             }
             return
@@ -680,7 +688,7 @@ priv fn spawn_drop(mut sim: BloodSim, x: f32, y: f32, radius: f32) {
 /// Advances the blood simulation by `dt` seconds (clamped for stability)
 /// and updates only the modified regions of `sim.frame`.
 pub fn BloodSim.step(mut sim: BloodSim, raw_dt: f32) {
-    let dt = std.f32.clamp(raw_dt, 0.001, 0.05)
+    let dt = std.f32.clamp(raw_dt, 0.001, 0.05) * sim.speed_scale
     sim.elapsed += dt
 
     advance_top_crest(mut sim, dt)
@@ -766,7 +774,7 @@ pub fn BloodSim.step(mut sim: BloodSim, raw_dt: f32) {
                 spawn_drop(mut sim, tip_x, d.head_y + d.radius * 0.7, d.radius)
             }
             if d.stall_timer > 2.2 || d.head_y > hf + 30.0 {
-                d = make_drip(mut sim.rng, sim.width, sim.height, i, count, false, sim.wave_count)
+                d = make_drip(mut sim.rng, sim.width, sim.height, i, count, false, sim.wave_count, sim.size_scale)
             }
         }
         sim.drips[i] = d
