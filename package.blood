@@ -1,12 +1,17 @@
 Package {
     name: "blood_screensaver"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "blood_screensaver.main"
+    windows: Windows {
+        product: "Blood Drip"
+        description: "Blood Drip Screensaver"
+        copyright: "Copyright (c) 2026 Ben Newcomb"
+    }
     ffi: Ffi {
         symbols: ["bs_host_*"]
         windows: Link {
             c_sources: ["csrc/win_host.c"]
-            libs: ["user32", "gdi32", "winmm"]
+            libs: ["user32", "gdi32", "winmm", "advapi32", "comctl32"]
         }
     }
 }

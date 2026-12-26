@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mmsystem.h>
+#include <commctrl.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -10,6 +11,9 @@
 #define BS_MODE_FULLSCREEN 0
 #define BS_MODE_PREVIEW    1
 #define BS_MODE_WINDOWED   2
+
+// Minimum simulated height for the preview pane.
+#define BS_PREVIEW_RENDER_H 480
 
 #define BS_POLL_QUIT       0
 #define BS_POLL_CONTINUE   1
@@ -26,6 +30,10 @@ typedef struct {
     uint32_t *bg_pixels;
     uint32_t width;
     uint32_t height;
+    // On-screen client size. Differs from width/height only in the preview pane,
+    // which renders larger and scales down so drips keep their proportions.
+    int view_w;
+    int view_h;
     int32_t mode;
     int32_t quit;
     int32_t pending_cmd;
@@ -55,6 +63,32 @@ static void bs_enable_dpi_awareness(void) {
     SetProcessDPIAware();
 }
 
+// The preview is a child of another process's window. Match that window's DPI
+// awareness so GetClientRect and our child window agree on the pane size.
+static void bs_adopt_parent_dpi(HWND parent) {
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32 == NULL) return;
+    typedef HANDLE (WINAPI *GetWndCtxFn)(HWND);
+    typedef HANDLE (WINAPI *SetThreadCtxFn)(HANDLE);
+    GetWndCtxFn get_ctx = (GetWndCtxFn)GetProcAddress(user32, "GetWindowDpiAwarenessContext");
+    SetThreadCtxFn set_ctx = (SetThreadCtxFn)GetProcAddress(user32, "SetThreadDpiAwarenessContext");
+    if (get_ctx == NULL || set_ctx == NULL) return;
+    HANDLE ctx = get_ctx(parent);
+    if (ctx != NULL) set_ctx(ctx);
+}
+
+static void bs_blit(HDC hdc) {
+    int w = (int)g_host.width;
+    int h = (int)g_host.height;
+    if (g_host.view_w == w && g_host.view_h == h) {
+        BitBlt(hdc, 0, 0, w, h, g_host.mem_dc, 0, 0, SRCCOPY);
+        return;
+    }
+    SetStretchBltMode(hdc, HALFTONE);
+    SetBrushOrgEx(hdc, 0, 0, NULL);
+    StretchBlt(hdc, 0, 0, g_host.view_w, g_host.view_h, g_host.mem_dc, 0, 0, w, h, SRCCOPY);
+}
+
 static LRESULT CALLBACK bs_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     switch (msg) {
         case WM_ERASEBKGND:
@@ -71,7 +105,7 @@ static LRESULT CALLBACK bs_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hwnd, &ps);
             if (g_host.mem_dc != NULL && g_host.width > 0 && g_host.height > 0) {
-                BitBlt(hdc, 0, 0, (int)g_host.width, (int)g_host.height, g_host.mem_dc, 0, 0, SRCCOPY);
+                bs_blit(hdc);
             }
             EndPaint(hwnd, &ps);
             return 0;
@@ -181,31 +215,64 @@ static int bs_create_dib(uint32_t w, uint32_t h) {
     return 1;
 }
 
-static void bs_capture_region(int src_x, int src_y, uint32_t w, uint32_t h) {
-    size_t count = (size_t)w * (size_t)h;
-    g_host.bg_pixels = (uint32_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, count * sizeof(uint32_t));
-    if (g_host.bg_pixels == NULL) return;
+// Draws the primary monitor's wallpaper, scaled, into mem_dc.
+static int bs_draw_wallpaper(HDC screen_dc, int w, int h) {
+    int sw = GetSystemMetrics(SM_CXSCREEN);
+    int sh = GetSystemMetrics(SM_CYSCREEN);
+    int ok = 0;
+    HDC dc = CreateCompatibleDC(screen_dc);
+    HBITMAP bmp = CreateCompatibleBitmap(screen_dc, sw, sh);
+    if (dc != NULL && bmp != NULL) {
+        HGDIOBJ old = SelectObject(dc, bmp);
+        if (PaintDesktop(dc)) {
+            SetStretchBltMode(g_host.mem_dc, HALFTONE);
+            SetBrushOrgEx(g_host.mem_dc, 0, 0, NULL);
+            ok = StretchBlt(g_host.mem_dc, 0, 0, w, h, dc, 0, 0, sw, sh, SRCCOPY);
+        }
+        SelectObject(dc, old);
+    }
+    if (bmp != NULL) DeleteObject(bmp);
+    if (dc != NULL) DeleteDC(dc);
+    return ok;
+}
 
+// Fills bg_pixels, or leaves it NULL (dark backdrop) if nothing could be captured.
+static void bs_capture_background(int src_x, int src_y, uint32_t w, uint32_t h) {
     HDC screen_dc = GetDC(NULL);
     if (screen_dc == NULL) return;
 
-    // Blit directly into our top-down DIB, then snapshot into bg_pixels.
-    BitBlt(g_host.mem_dc, 0, 0, (int)w, (int)h, screen_dc, src_x, src_y, SRCCOPY | CAPTUREBLT);
+    // Draw directly into our top-down DIB, then snapshot into bg_pixels.
+    int ok;
+    if (g_host.mode == BS_MODE_PREVIEW) {
+        // A screen grab here would show the settings window that hosts the pane.
+        ok = bs_draw_wallpaper(screen_dc, (int)w, (int)h);
+    } else {
+        ok = BitBlt(g_host.mem_dc, 0, 0, (int)w, (int)h, screen_dc, src_x, src_y, SRCCOPY | CAPTUREBLT);
+    }
     ReleaseDC(NULL, screen_dc);
+    if (!ok) return;
+    GdiFlush();
 
+    size_t count = (size_t)w * (size_t)h;
+    g_host.bg_pixels = (uint32_t *)HeapAlloc(GetProcessHeap(), 0, count * sizeof(uint32_t));
+    if (g_host.bg_pixels == NULL) return;
     memcpy(g_host.bg_pixels, g_host.dib_pixels, count * sizeof(uint32_t));
 }
 
 int32_t bs_host_init(int32_t mode, uint64_t parent_hwnd, int32_t capture_desktop) {
     ZeroMemory(&g_host, sizeof(g_host));
+    HWND preview_parent = (HWND)(uintptr_t)parent_hwnd;
+    // A preview without a live pane has nowhere to draw; never fall back to a real window.
+    if (mode == BS_MODE_PREVIEW && !IsWindow(preview_parent)) return 0;
     bs_enable_dpi_awareness();
+    if (mode == BS_MODE_PREVIEW) bs_adopt_parent_dpi(preview_parent);
     timeBeginPeriod(1);
 
     QueryPerformanceFrequency(&g_host.qpc_freq);
     QueryPerformanceCounter(&g_host.qpc_start);
     g_host.start_tick = GetTickCount64();
     g_host.mode = mode;
-    g_host.parent = (HWND)(uintptr_t)parent_hwnd;
+    g_host.parent = preview_parent;
 
     HINSTANCE hinst = GetModuleHandleW(NULL);
     WNDCLASSEXW wc;
@@ -237,7 +304,7 @@ int32_t bs_host_init(int32_t mode, uint64_t parent_hwnd, int32_t capture_desktop
         if (vh <= 0) vh = 720;
         w = (uint32_t)vw;
         h = (uint32_t)vh;
-    } else if (mode == BS_MODE_PREVIEW && g_host.parent != NULL && IsWindow(g_host.parent)) {
+    } else if (mode == BS_MODE_PREVIEW) {
         RECT rc;
         GetClientRect(g_host.parent, &rc);
         int pw = rc.right - rc.left;
@@ -265,6 +332,13 @@ int32_t bs_host_init(int32_t mode, uint64_t parent_hwnd, int32_t capture_desktop
         ex_style = 0;
     }
 
+    g_host.view_w = (int)w;
+    g_host.view_h = (int)h;
+    if (g_host.mode == BS_MODE_PREVIEW && h < BS_PREVIEW_RENDER_H) {
+        uint32_t scale = (BS_PREVIEW_RENDER_H + h - 1) / h;
+        w *= scale;
+        h *= scale;
+    }
     g_host.width = w;
     g_host.height = h;
 
@@ -273,12 +347,12 @@ int32_t bs_host_init(int32_t mode, uint64_t parent_hwnd, int32_t capture_desktop
     }
 
     // Capture the live screen BEFORE creating our window so we capture what is underneath.
-    if (capture_desktop != 0 && g_host.mode != BS_MODE_PREVIEW) {
-        bs_capture_region(x, y, w, h);
+    if (capture_desktop != 0) {
+        bs_capture_background(x, y, w, h);
     }
 
-    int win_w = (int)w;
-    int win_h = (int)h;
+    int win_w = g_host.view_w;
+    int win_h = g_host.view_h;
     int win_x = x;
     int win_y = y;
 
@@ -350,7 +424,7 @@ int32_t bs_host_present(const uint32_t *src, size_t len) {
 
     HDC hdc = GetDC(g_host.hwnd);
     if (hdc == NULL) return 0;
-    BitBlt(hdc, 0, 0, (int)g_host.width, (int)g_host.height, g_host.mem_dc, 0, 0, SRCCOPY);
+    bs_blit(hdc);
     ReleaseDC(g_host.hwnd, hdc);
     return 1;
 }
@@ -397,22 +471,168 @@ void bs_host_sleep_ms(uint32_t ms) {
     }
 }
 
-int32_t bs_host_show_config(uint64_t parent_hwnd) {
+// ---- Settings ----
+// Value order matches Settings.to_values in settings.blood.
+#define BS_SLIDER_COUNT 3
+#define BS_SETTING_DARK 3
+#define BS_SETTING_COUNT 4
+
+static const wchar_t *BS_REG_KEY = L"Software\\BloodDrip";
+static const wchar_t *BS_REG_NAMES[BS_SETTING_COUNT] = {
+    L"Amount", L"Speed", L"Thickness", L"DarkBackdrop"
+};
+
+// Overwrites only the values that are saved; the caller supplies defaults.
+void bs_host_load_settings(int32_t *values, size_t len) {
+    for (size_t i = 0; i < BS_SETTING_COUNT && i < len; i++) {
+        DWORD v = 0;
+        DWORD size = sizeof(v);
+        if (RegGetValueW(HKEY_CURRENT_USER, BS_REG_KEY, BS_REG_NAMES[i], RRF_RT_REG_DWORD, NULL, &v, &size) == ERROR_SUCCESS) {
+            values[i] = (int32_t)v;
+        }
+    }
+}
+
+int32_t bs_host_save_settings(const int32_t *values, size_t len) {
+    LSTATUS err = ERROR_SUCCESS;
+    for (size_t i = 0; i < BS_SETTING_COUNT && i < len && err == ERROR_SUCCESS; i++) {
+        DWORD v = (DWORD)values[i];
+        err = RegSetKeyValueW(HKEY_CURRENT_USER, BS_REG_KEY, BS_REG_NAMES[i], REG_DWORD, &v, sizeof(v));
+    }
+    if (err != ERROR_SUCCESS) {
+        MessageBoxW(NULL, L"Your settings could not be saved.", L"Blood Drip Settings", MB_OK | MB_ICONERROR);
+        return 0;
+    }
+    return 1;
+}
+
+#define BS_ID_SLIDER 100
+#define BS_ID_VALUE  200
+#define BS_ID_DARK   300
+
+typedef struct {
+    int32_t min;
+    int32_t max;
+    int32_t *values;
+} BsConfig;
+
+static void bs_show_slider_value(HWND dlg, int i) {
+    wchar_t text[16];
+    int pos = (int)SendDlgItemMessageW(dlg, BS_ID_SLIDER + i, TBM_GETPOS, 0, 0);
+    wsprintfW(text, L"%d%%", pos);
+    SetDlgItemTextW(dlg, BS_ID_VALUE + i, text);
+}
+
+static INT_PTR CALLBACK bs_config_proc(HWND dlg, UINT msg, WPARAM wparam, LPARAM lparam) {
+    switch (msg) {
+        case WM_INITDIALOG: {
+            const BsConfig *cfg = (const BsConfig *)lparam;
+            SetWindowLongPtrW(dlg, DWLP_USER, (LONG_PTR)lparam);
+            for (int i = 0; i < BS_SLIDER_COUNT; i++) {
+                HWND slider = GetDlgItem(dlg, BS_ID_SLIDER + i);
+                SendMessageW(slider, TBM_SETRANGE, FALSE, MAKELPARAM(cfg->min, cfg->max));
+                SendMessageW(slider, TBM_SETTICFREQ, 50, 0);
+                SendMessageW(slider, TBM_SETLINESIZE, 0, 5);
+                SendMessageW(slider, TBM_SETPAGESIZE, 0, 25);
+                SendMessageW(slider, TBM_SETPOS, TRUE, cfg->values[i]);
+                bs_show_slider_value(dlg, i);
+            }
+            CheckDlgButton(dlg, BS_ID_DARK, cfg->values[BS_SETTING_DARK] ? BST_CHECKED : BST_UNCHECKED);
+            return TRUE;
+        }
+
+        case WM_HSCROLL: {
+            int i = GetDlgCtrlID((HWND)lparam) - BS_ID_SLIDER;
+            if (i >= 0 && i < BS_SLIDER_COUNT) bs_show_slider_value(dlg, i);
+            return TRUE;
+        }
+
+        case WM_COMMAND:
+            if (LOWORD(wparam) == IDOK) {
+                BsConfig *cfg = (BsConfig *)GetWindowLongPtrW(dlg, DWLP_USER);
+                for (int i = 0; i < BS_SLIDER_COUNT; i++) {
+                    cfg->values[i] = (int32_t)SendDlgItemMessageW(dlg, BS_ID_SLIDER + i, TBM_GETPOS, 0, 0);
+                }
+                cfg->values[BS_SETTING_DARK] = IsDlgButtonChecked(dlg, BS_ID_DARK) == BST_CHECKED;
+                EndDialog(dlg, 1);
+                return TRUE;
+            }
+            if (LOWORD(wparam) == IDCANCEL) {
+                EndDialog(dlg, 0);
+                return TRUE;
+            }
+            break;
+
+        default:
+            break;
+    }
+    return FALSE;
+}
+
+// The Blood build has no resource step, so the dialog template is assembled in memory.
+static WORD *bs_put_text(WORD *p, const wchar_t *text) {
+    do {
+        *p++ = (WORD)*text;
+    } while (*text++ != 0);
+    return p;
+}
+
+static WORD *bs_put_control(WORD *p, DLGTEMPLATE *dlg, const wchar_t *cls, const wchar_t *text,
+                            DWORD style, WORD id, short x, short y, short cx, short cy) {
+    p = (WORD *)(((uintptr_t)p + 3) & ~(uintptr_t)3);
+    DLGITEMTEMPLATE *item = (DLGITEMTEMPLATE *)p;
+    item->style = style | WS_CHILD | WS_VISIBLE;
+    item->dwExtendedStyle = 0;
+    item->x = x;
+    item->y = y;
+    item->cx = cx;
+    item->cy = cy;
+    item->id = id;
+    p = bs_put_text((WORD *)(item + 1), cls);
+    p = bs_put_text(p, text);
+    *p++ = 0; // no creation data
+    dlg->cdit++;
+    return p;
+}
+
+// Returns 1 with `values` updated when the user confirms, 0 when cancelled.
+int32_t bs_host_show_config(uint64_t parent_hwnd, int32_t min, int32_t max, int32_t *values, size_t len) {
+    if (values == NULL || len < BS_SETTING_COUNT) return 0;
+    bs_enable_dpi_awareness();
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES };
+    InitCommonControlsEx(&icc);
+
+    static DWORD storage[512];
+    ZeroMemory(storage, sizeof(storage));
+    DLGTEMPLATE *dlg = (DLGTEMPLATE *)storage;
+    dlg->style = DS_SETFONT | DS_FIXEDSYS | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    dlg->cx = 230;
+    dlg->cy = 116;
+    WORD *p = (WORD *)(dlg + 1);
+    *p++ = 0; // no menu
+    *p++ = 0; // default dialog class
+    p = bs_put_text(p, L"Blood Drip Settings");
+    *p++ = 8;
+    p = bs_put_text(p, L"MS Shell Dlg");
+
+    // '&' mnemonics on a label move focus to the control that follows it.
+    static const wchar_t *labels[BS_SLIDER_COUNT] = { L"&Amount", L"&Speed", L"&Thickness" };
+    for (int i = 0; i < BS_SLIDER_COUNT; i++) {
+        short y = (short)(8 + i * 22);
+        p = bs_put_control(p, dlg, L"Static", labels[i], SS_LEFT, (WORD)-1, 8, y + 3, 42, 9);
+        p = bs_put_control(p, dlg, TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP,
+                           (WORD)(BS_ID_SLIDER + i), 50, y, 144, 18);
+        p = bs_put_control(p, dlg, L"Static", L"", SS_RIGHT, (WORD)(BS_ID_VALUE + i), 196, y + 3, 26, 9);
+    }
+    p = bs_put_control(p, dlg, L"Button", L"&Dark background instead of the desktop",
+                       BS_AUTOCHECKBOX | WS_TABSTOP, BS_ID_DARK, 8, 76, 214, 10);
+    p = bs_put_control(p, dlg, L"Button", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK, 118, 95, 50, 14);
+    bs_put_control(p, dlg, L"Button", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL, 172, 95, 50, 14);
+
     HWND owner = (HWND)(uintptr_t)parent_hwnd;
-    MessageBoxW(
-        owner,
-        L"Blood Screensaver (written in the Blood programming language)\n\n"
-        L"Drips glossy, physics-simulated crimson blood down your monitor.\n\n"
-        L"Command-line options:\n"
-        L"  /s            Fullscreen screensaver over live desktop\n"
-        L"  /s /dark      Fullscreen screensaver over dark obsidian glass\n"
-        L"  /p <HWND>     Windows Screen Saver Settings preview\n"
-        L"  /w            Windowed interactive mode\n"
-        L"                (R: reset, D: dark/screen toggle, Space: surge, Esc/Q: quit)",
-        L"Blood Screensaver",
-        MB_OK | MB_ICONINFORMATION
-    );
-    return 0;
+    if (!IsWindow(owner)) owner = NULL;
+    BsConfig cfg = { min, max, values };
+    return DialogBoxIndirectParamW(GetModuleHandleW(NULL), dlg, owner, bs_config_proc, (LPARAM)&cfg) == 1;
 }
 
 void bs_host_shutdown(void) {

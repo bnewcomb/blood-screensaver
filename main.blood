@@ -9,7 +9,7 @@ priv fn resolve_seed(explicit_seed: u64) -> u64 needs { std.sys.Clock } {
 }
 
 priv fn run_dump_frame(cfg: LaunchConfig, seed: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let sim = BloodSim.new(cfg.dump_width, cfg.dump_height, seed, true)
+    let sim = BloodSim.new(cfg.dump_width, cfg.dump_height, seed, true, Settings {}.with_overrides(cfg))
     let f: u32 = 0
     while f < cfg.dump_frames {
         sim.step(1.0 / 60.0)
@@ -26,25 +26,36 @@ priv fn run_dump_frame(cfg: LaunchConfig, seed: u64) -> u8 needs { std.sys.Fs, s
     if ok { 0 } else { 1 }
 }
 
+priv fn load_settings() -> Settings needs { WinHost } {
+    let values = Settings {}.to_values()
+    WinHost.load_settings(mut values)
+    Settings.from_values(values)
+}
+
+priv fn run_config(parent_hwnd: u64) -> u8 needs { WinHost } {
+    let values = load_settings().to_values()
+    if WinHost.show_config(parent_hwnd, SETTING_MIN, SETTING_MAX, mut values) == 0 {
+        return 0
+    }
+    if WinHost.save_settings(values) != 0 { 0 } else { 1 }
+}
+
 priv fn run_windowed_host(cfg: LaunchConfig, seed: u64) -> u8 needs { WinHost } {
     let host_mode = match cfg.mode {
         .Fullscreen => HOST_MODE_FULLSCREEN
         .Preview { .. } => HOST_MODE_PREVIEW
         .Windowed => HOST_MODE_WINDOWED
-        .Config { parent_hwnd } => {
-            let _ = WinHost.show_config(parent_hwnd)
-            return 0
-        }
+        .Config { parent_hwnd } => return run_config(parent_hwnd)
         .DumpFrame => return 0
     }
 
     let parent_hwnd: u64 = match cfg.mode {
         .Preview { parent_hwnd } => parent_hwnd
-        .Config { parent_hwnd } => parent_hwnd
         _ => 0
     }
 
-    let capture_flag: i32 = if cfg.dark_backdrop { 0 } else { 1 }
+    let settings = load_settings().with_overrides(cfg)
+    let capture_flag: i32 = if settings.dark_backdrop { 0 } else { 1 }
     if WinHost.init(host_mode, parent_hwnd, capture_flag) == 0 {
         return 2
     }
@@ -53,9 +64,9 @@ priv fn run_windowed_host(cfg: LaunchConfig, seed: u64) -> u8 needs { WinHost } 
     let w = WinHost.width()
     let h = WinHost.height()
     let has_cap = WinHost.has_capture() != 0
-    let start_dark = cfg.dark_backdrop || !has_cap || host_mode == HOST_MODE_PREVIEW
+    let start_dark = settings.dark_backdrop || !has_cap
 
-    let sim = BloodSim.new(w, h, seed, start_dark)
+    let sim = BloodSim.new(w, h, seed, start_dark, settings)
     if has_cap {
         let _ = WinHost.copy_bg(mut sim.desktop_bg)
     }

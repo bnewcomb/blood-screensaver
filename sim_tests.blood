@@ -1,13 +1,13 @@
 namespace blood_screensaver
 
-test "parses default fullscreen and Windows screensaver flags" {
+test "parses Windows screensaver flags" {
     let c0 = parse_launch_args([])
-    assert c0.mode is .Fullscreen
-    assert !c0.dark_backdrop
+    assert c0.mode is .Config { parent_hwnd: 0 }
+    assert c0.dark_backdrop is .None
 
     let c1 = parse_launch_args(["/S", "/dark"])
     assert c1.mode is .Fullscreen
-    assert c1.dark_backdrop
+    assert c1.dark_backdrop is .Some(true)
 
     let c2 = parse_launch_args(["/p", "123456"])
     assert c2.mode is .Preview { parent_hwnd: 123456 }
@@ -38,7 +38,7 @@ test "PRNG is deterministic and stays in [0, 1)" {
 }
 
 test "blood simulation drips downward and renders glossy crimson pixels" {
-    let sim = BloodSim.new(72, 56, 42, true)
+    let sim = BloodSim.new(72, 56, 42, true, Settings {})
     assert sim.covered_pixels() == 0
 
     for _ in 0..30 {
@@ -65,7 +65,7 @@ test "blood simulation drips downward and renders glossy crimson pixels" {
 }
 
 test "reset clears blood coverage and surge spawns active drips" {
-    let sim = BloodSim.new(64, 48, 7, true)
+    let sim = BloodSim.new(64, 48, 7, true, Settings {})
     for _ in 0..20 {
         sim.step(1.0 / 30.0)
     }
@@ -82,7 +82,7 @@ test "reset clears blood coverage and surge spawns active drips" {
 }
 
 test "BMP encoder writes valid 24-bit header and expected size" {
-    let sim = BloodSim.new(48, 36, 99, true)
+    let sim = BloodSim.new(48, 36, 99, true, Settings {})
     for _ in 0..15 {
         sim.step(1.0 / 30.0)
     }
@@ -90,4 +90,52 @@ test "BMP encoder writes valid 24-bit header and expected size" {
     assert bmp.len() == 54 + 48 * 36 * 3
     assert bmp[0] == 'B'
     assert bmp[1] == 'M'
+}
+
+test "command line overrides saved settings and clamps to range" {
+    let saved = Settings { amount: 150, speed: 80, thickness: 120, dark_backdrop: true }
+    assert saved.with_overrides(parse_launch_args(["/s"])) == saved
+
+    let cfg = parse_launch_args(["/s", "--speed", "60", "--amount", "9999", "--thickness", "junk", "/live"])
+    let merged = saved.with_overrides(cfg)
+    assert merged.speed == 60
+    assert merged.amount == SETTING_MAX
+    assert merged.thickness == 120
+    assert !merged.dark_backdrop
+}
+
+test "settings survive the host value layout and reject corrupt values" {
+    let s = Settings { amount: 60, speed: 70, thickness: 180, dark_backdrop: true }
+    assert Settings.from_values(s.to_values()) == s
+
+    let bad = Settings.from_values([-5, 100_000, 0, 7])
+    assert bad.amount == SETTING_MIN
+    assert bad.speed == SETTING_MAX
+    assert bad.thickness == SETTING_MIN
+    assert bad.dark_backdrop
+}
+
+test "amount, speed and thickness each change the simulation" {
+    let covered: Vec<u64> = []
+    for s in [
+        Settings { thickness: 50 },
+        Settings {},
+        Settings { thickness: 200 },
+        Settings { speed: 50 },
+        Settings { speed: 200 },
+    ] {
+        let sim = BloodSim.new(480, 270, 42, true, s)
+        for _ in 0..60 {
+            sim.step(1.0 / 30.0)
+        }
+        covered.push(sim.covered_pixels())
+    }
+    assert covered[0] < covered[1]
+    assert covered[1] < covered[2]
+    assert covered[3] < covered[1]
+    assert covered[1] < covered[4]
+
+    let few = BloodSim.new(480, 270, 42, true, Settings { amount: 50 })
+    let many = BloodSim.new(480, 270, 42, true, Settings { amount: 200 })
+    assert many.drips.len() == few.drips.len() * 4
 }
